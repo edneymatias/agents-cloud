@@ -1,0 +1,51 @@
+# ACE-Step 1.5 Turbo on Google Colab G4 via acestep.cpp x86_64 CUDA (api = "acestep").
+# Reuses the exact model artifacts from Omarchy's local recipe so Flowtunes works seamlessly.
+name = "ACE-Step 1.5 Turbo"
+vendor = "ace-step"
+kind = "music"
+vocals = true
+runtime = "acestep-x86-cuda"
+download_gib = 7.57
+
+[[target]]
+provider = "colab"
+gpu = "L4"
+cost_rate = 4.82
+cost_unit = "CU/h"
+cold_start_s = 100
+warm_start_s = 10
+measured = "measurements/ace-step-1.5-turbo-colab-g4.toml"
+
+[[target]]
+provider = "colab"
+gpu = "A100"
+cost_rate = 11.77
+cost_unit = "CU/h"
+cold_start_s = 100
+warm_start_s = 10
+measured = "measurements/ace-step-1.5-turbo-colab-g4.toml"
+
+[[target]]
+provider = "colab"
+gpu = "G4"
+cost_rate = 10.05
+cost_unit = "CU/h"
+cold_start_s = 100
+warm_start_s = 10
+measured = "measurements/ace-step-1.5-turbo-colab-g4.toml"
+
+[[artifacts]]
+repo = "Serveurperso/ACE-Step-1.5-GGUF"
+revision = "666ac70204440867d8c01ba4b119cc79c95b370a"
+license = "mit"
+files = ["acestep-5Hz-lm-4B-Q8_0.gguf", "acestep-v15-turbo-Q8_0.gguf", "Qwen3-Embedding-0.6B-Q8_0.gguf", "vae-BF16.gguf"]
+dest = "acestep"
+model = "."
+
+[[variant]]
+peak_ram_gib = 8
+peak_gpu_gib = 8
+
+[tunnel]
+local_port = 8085
+idle_stop_minutes = 15

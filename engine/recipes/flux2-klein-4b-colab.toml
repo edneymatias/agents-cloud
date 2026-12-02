@@ -1,0 +1,67 @@
+# FLUX.2 Klein 4B on Google Colab G4 via stable-diffusion.cpp x86_64 CUDA (api = "sdcpp").
+# Reuses the exact model artifacts from Omarchy's local recipe so Fantasi works seamlessly.
+name = "FLUX.2 Klein 4B"
+vendor = "bfl"
+kind = "image"
+edit = true
+runtime = "sdcpp-x86-cuda"
+download_gib = 8.3
+
+[[target]]
+provider = "colab"
+gpu = "L4"
+cost_rate = 4.82
+cost_unit = "CU/h"
+cold_start_s = 120
+warm_start_s = 12
+measured = "measurements/flux2-klein-4b-colab-g4.toml"
+
+[[target]]
+provider = "colab"
+gpu = "A100"
+cost_rate = 11.77
+cost_unit = "CU/h"
+cold_start_s = 120
+warm_start_s = 12
+measured = "measurements/flux2-klein-4b-colab-g4.toml"
+
+[[target]]
+provider = "colab"
+gpu = "G4"
+cost_rate = 10.05
+cost_unit = "CU/h"
+cold_start_s = 120
+warm_start_s = 12
+measured = "measurements/flux2-klein-4b-colab-g4.toml"
+
+[[artifacts]]
+repo = "leejet/FLUX.2-klein-4B-GGUF"
+revision = "3b1f5a9dc3abb32238b053aeb3d823c30afdacbd"
+license = "apache-2.0"
+files = ["flux-2-klein-4b-Q8_0.gguf"]
+model = "flux-2-klein-4b-Q8_0.gguf"
+
+[[artifacts]]
+repo = "unsloth/Qwen3-4B-GGUF"
+revision = "22c9fc8a8c7700b76a1789366280a6a5a1ad1120"
+license = "apache-2.0"
+files = ["Qwen3-4B-Q8_0.gguf"]
+text_encoder = "Qwen3-4B-Q8_0.gguf"
+
+[[artifacts]]
+repo = "Comfy-Org/flux2-klein-4B"
+revision = "5b3abca5c0dc1ecd4eaf3340868d09063fc1c965"
+license = "apache-2.0"
+files = ["split_files/vae/flux2-vae.safetensors"]
+vae = "split_files/vae/flux2-vae.safetensors"
+
+[[variant]]
+peak_ram_gib = 12
+peak_gpu_gib = 12
+
+[tunnel]
+local_port = 1234
+idle_stop_minutes = 15
+
+[server]
+args = ["--cfg-scale", "1.0", "--steps", "4", "--sampling-method", "euler"]

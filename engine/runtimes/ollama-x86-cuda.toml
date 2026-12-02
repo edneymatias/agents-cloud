@@ -1,0 +1,66 @@
+# Prebuilt Ollama CUDA server on x86_64 Linux (Colab T4 / L4 / A100 / G4).
+# Installs in ~10 seconds with zero C++ compilation and serves OpenAI /v1 on remote :8090.
+api = "openai"
+port = 8090
+gpus = ["L4", "A100", "G4", "T4"]
+
+bootstrap_script = """
+export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
+
+if ! command -v ollama >/dev/null 2>&1; then
+  echo "[1/3] Installing prebuilt Ollama CUDA binary..."
+  if ! command -v zstd >/dev/null 2>&1; then
+    apt-get -qq update
+    apt-get -qq install -y zstd
+  fi
+  curl -fsSL https://ollama.com/install.sh | sh
+fi
+
+echo "[2/3] Starting Ollama server on 127.0.0.1:${OMARCHY_CLOUD_PORT}..."
+pkill -f "ollama serve" 2>/dev/null || true
+sleep 1
+
+export OLLAMA_HOST="127.0.0.1:${OMARCHY_CLOUD_PORT}"
+export OLLAMA_KEEP_ALIVE="30m"
+export OLLAMA_FLASH_ATTENTION="1"
+export OLLAMA_NUM_PARALLEL="2"
+
+nohup ollama serve > /content/ollama-server.log 2>&1 < /dev/null &
+srv_pid=$!
+
+for _ in $(seq 1 30); do
+  if ! kill -0 "$srv_pid" 2>/dev/null; then
+    tail -n 40 /content/ollama-server.log >&2 || true
+    exit 42
+  fi
+  if curl -sf "http://127.0.0.1:${OMARCHY_CLOUD_PORT}/api/tags" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
+
+MODEL_REF=$(python3 - <<'PY'
+import json, os
+artifacts = json.loads(os.environ["OMARCHY_CLOUD_ARTIFACTS_JSON"])
+art = artifacts[0]
+repo = art["repo"]
+quant = art.get("quant") or "Q4_K_M"
+print(f"hf.co/{repo}:{quant}")
+PY
+)
+
+echo "[3/3] Pulling ${MODEL_REF} and aliasing as ${OMARCHY_CLOUD_RECIPE}..."
+ollama pull "$MODEL_REF"
+printf 'FROM %s\nPARAMETER num_ctx 65536\n' "$MODEL_REF" > /content/Modelfile
+ollama create "${OMARCHY_CLOUD_RECIPE}" -f /content/Modelfile
+
+# Warm up model into VRAM so the first prompt is instant.
+curl -sf "http://127.0.0.1:${OMARCHY_CLOUD_PORT}/api/generate" \
+  -d "{\"model\":\"${OMARCHY_CLOUD_RECIPE}\",\"prompt\":\"\",\"keep_alive\":\"30m\"}" >/dev/null 2>&1 || true
+
+curl -sf "http://127.0.0.1:${OMARCHY_CLOUD_PORT}/v1/models" >/dev/null 2>&1
+echo "Ollama ready on 127.0.0.1:${OMARCHY_CLOUD_PORT} with ${OMARCHY_CLOUD_RECIPE}"
+"""
+
+[inputs]
+key = { env = "OMARCHY_CLOUD_API_KEY" }

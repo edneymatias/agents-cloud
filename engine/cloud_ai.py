@@ -1,0 +1,825 @@
+#!/usr/bin/python3
+"""CLI engine for omarchy-cloud-ai: decoupled cloud GPU recipes for Omarchy."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+# Allow running both as `python3 engine/cloud_ai.py` and imported as `engine.cloud_ai`.
+ENGINE_DIR = Path(__file__).resolve().parent
+if str(ENGINE_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(ENGINE_DIR.parent))
+
+from engine.catalog import CloudCatalog, load_catalog  # noqa: E402
+from engine.providers import DRIVERS, DriverError, get_driver  # noqa: E402
+from engine.state import (  # noqa: E402
+    cloud_state_dir,
+    ensure_api_key,
+    load_cloud_status,
+    local_state_dir,
+    save_cloud_list,
+    save_cloud_status,
+    save_cloud_usage,
+    sync_agent_local_bridge,
+    write_opencode_overlay,
+    write_pi_overlay,
+)
+from engine.watchdog import IdleWatchdogProxy  # noqa: E402
+
+
+DEFAULT_WAIT_FOR_GPU_SECONDS = 30 * 60
+WAIT_POLL_BASE_SECONDS = 60
+WAIT_POLL_MAX_SECONDS = 90
+
+
+def _is_capacity_error(err: Exception | str) -> bool:
+    low = str(err).lower()
+    return any(tok in low for tok in ("503", "unavailable", "timed out", "capacity"))
+
+
+def _allocate_with_wait(
+    targets: list[dict[str, Any]],
+    rid: str,
+    on_target_switch: Callable[[dict[str, Any], int, int], None],
+    on_progress: Callable[[str, float | None, str], None],
+    *,
+    wait_seconds: int = DEFAULT_WAIT_FOR_GPU_SECONDS,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
+    jitter_fn: Callable[[], int] = lambda: random.randint(-5, 5),
+    driver_getter: Callable[[str], Any] = get_driver,
+) -> tuple[Any, Any, str, str]:
+    """Allocate a cloud GPU across fallback targets, politely waiting for capacity.
+
+    Providers that implement `check_availability(gpu)` are probed without allocating
+    VMs; providers returning `None` (such as Google Colab) probe directly via
+    `provision()`. Non-capacity errors (auth expired, session limits) fail fast.
+    """
+    deadline = clock_fn() + max(0, wait_seconds)
+    last_prov_err: Exception | None = None
+    round_idx = 0
+
+    while True:
+        saw_capacity_block = False
+        for idx, cand in enumerate(targets):
+            cand_provider = str(cand["provider"])
+            cand_gpu = str(cand["gpu"])
+            cand_driver = driver_getter(cand_provider)
+            if round_idx > 0 or idx > 0:
+                on_target_switch(cand, round_idx, idx)
+
+            avail = cand_driver.check_availability(cand_gpu)
+            if avail is False:
+                saw_capacity_block = True
+                continue
+
+            try:
+                session = cand_driver.provision(gpu=cand_gpu, recipe_id=rid, on_progress=on_progress)
+                return session, cand_driver, cand_provider, cand_gpu
+            except Exception as prov_exc:
+                last_prov_err = prov_exc
+                if _is_capacity_error(prov_exc):
+                    saw_capacity_block = True
+                    continue
+                raise
+
+        remaining = deadline - clock_fn()
+        if not saw_capacity_block or remaining <= 0:
+            raise last_prov_err or DriverError(f"No GPU available for {rid}")
+
+        base_wait = min(WAIT_POLL_BASE_SECONDS + round_idx * 10, WAIT_POLL_MAX_SECONDS)
+        wait_s = max(1, min(int(remaining), base_wait + jitter_fn()))
+        mins_left = max(1, int((remaining + 59) // 60))
+        on_progress(
+            "allocating",
+            0.05,
+            f"Waiting for GPU — retrying in {wait_s}s ({mins_left}m left)",
+        )
+        sleep_fn(wait_s)
+        round_idx += 1
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _provider_icon_path(provider_id: str) -> str | None:
+    if not provider_id:
+        return None
+    svg = ENGINE_DIR.parent / "assets" / f"{provider_id.lower()}.svg"
+    return str(svg) if svg.is_file() else None
+
+
+def _notify(
+    title: str,
+    body: str,
+    urgency: str = "normal",
+    glyph: str = "󰅟",
+    exec_cmd: list[str] | None = None,
+    sticky: bool = False,
+    image: str | None = None,
+) -> None:
+    binary = "/usr/share/omarchy/bin/omarchy-notification-send"
+    if not Path(binary).is_file():
+        binary = "omarchy-notification-send"
+    cmd = [binary, "-u", urgency]
+    if image and Path(image).is_file():
+        cmd += ["--image", image]
+    else:
+        cmd += ["-g", glyph]
+    if sticky:
+        cmd.append("--sticky")
+    cmd += [title, body]
+    if exec_cmd:
+        cmd += ["--exec", *exec_cmd]
+    try:
+        subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
+def _probe_providers() -> tuple[dict[str, tuple[bool, str]], dict[str, list[str]]]:
+    auth_result: dict[str, tuple[bool, str]] = {}
+    eligible_result: dict[str, list[str]] = {}
+    for pid in DRIVERS:
+        driver = get_driver(pid)
+        avail, reason = driver.is_available()
+        if not avail:
+            auth_result[pid] = (False, reason)
+            continue
+        snap = driver.usage()
+        if snap.eligible_gpus:
+            eligible_result[pid] = list(snap.eligible_gpus)
+        if not snap.authenticated:
+            auth_result[pid] = (False, f"Sign in to {driver.display_name} first")
+        elif snap.remaining is not None and snap.remaining <= 0:
+            auth_result[pid] = (False, f"No {snap.unit} balance available on {driver.display_name}")
+        else:
+            auth_result[pid] = (True, "")
+    return auth_result, eligible_result
+
+
+def _pid_alive(pid: Any) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _reconcile_stale_pids(status: dict[str, Any]) -> dict[str, Any]:
+    """Reset models stuck in activating/active when their local runner/watchdog died (e.g. after reboot)."""
+    changed = False
+    for rid, m in (status.get("models") or {}).items():
+        if not isinstance(m, dict):
+            continue
+        unit = m.get("unit")
+        dead_activating = unit == "activating" and not _pid_alive(m.get("runner_pid"))
+        dead_active = unit == "active" and not _pid_alive(m.get("watchdog_pid"))
+        if dead_activating or dead_active:
+            sid = m.get("session_id")
+            pid = m.get("provider")
+            if sid and pid:
+                try:
+                    get_driver(str(pid)).stop(str(sid))
+                    _notify(
+                        f"{m.get('name', rid)} cleaned up",
+                        f"Stopped orphaned {str(pid).upper()} session after restart.",
+                    )
+                except Exception:
+                    pass
+            m["unit"] = "inactive"
+            m["phase"] = "stopped"
+            m["progress"] = None
+            m["runner_pid"] = None
+            m["watchdog_pid"] = None
+            m["tunnel_pid"] = None
+            m["session_id"] = None
+            m["since_ms"] = None
+            changed = True
+    if changed:
+        save_cloud_status(status)
+    return status
+
+
+def _refresh_list(catalog: CloudCatalog, status: dict[str, Any]) -> list[dict[str, Any]]:
+    status = _reconcile_stale_pids(status)
+    auth_map, eligible_map = _probe_providers()
+    entries = catalog.list_entries(auth_map, status.get("models") or {}, eligible_by_provider=eligible_map)
+    save_cloud_list(entries)
+    return entries
+
+
+def cmd_login(args: argparse.Namespace) -> int:
+    driver = get_driver(args.provider)
+    try:
+        driver.login()
+    except DriverError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    catalog = load_catalog()
+    status = load_cloud_status()
+    _refresh_list(catalog, status)
+    print(f"Signed in to {driver.display_name}")
+    return 0
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    catalog = load_catalog()
+    status = load_cloud_status()
+    entries = _refresh_list(catalog, status)
+    if args.json:
+        print(json.dumps(entries, indent=2))
+        return 0
+    for e in entries:
+        mark = "*" if e["active"] else ("+" if e["available"] else "-")
+        rate = f"{e['cost_rate']} {e['cost_unit']}" if e.get("cost_rate") is not None else ""
+        print(f"{mark} {e['id']:<30} {e['kind']:<6} {e['provider']}/{e['gpu']:<10} {rate}")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    status = load_cloud_status()
+    if args.json:
+        print(json.dumps(status, indent=2))
+        return 0
+    models = status.get("models") or {}
+    if not models:
+        print("No cloud models configured.")
+        return 0
+    for rid, m in models.items():
+        print(f"{rid}: {m.get('unit', 'inactive')} ({m.get('provider')}/{m.get('gpu')}) {m.get('endpoint', '')}")
+    return 0
+
+
+def cmd_usage(args: argparse.Namespace) -> int:
+    providers = [args.provider] if args.provider else list(DRIVERS.keys())
+    out: dict[str, Any] = {}
+    for pid in providers:
+        driver = get_driver(pid)
+        snap = driver.usage()
+        out[pid] = {
+            "provider": snap.provider,
+            "authenticated": snap.authenticated,
+            "remaining": snap.remaining,
+            "total": snap.total,
+            "burn_rate_per_hour": snap.burn_rate_per_hour,
+            "unit": snap.unit,
+            "eligible_gpus": snap.eligible_gpus,
+            "active_sessions": snap.active_sessions,
+            "error": snap.error,
+            "fetched_ms": int(time.time() * 1000),
+        }
+    save_cloud_usage(out)
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        for pid, u in out.items():
+            if u["error"]:
+                print(f"{pid}: {u['error']}")
+            else:
+                rem = f"{u['remaining']:.2f}" if isinstance(u["remaining"], (int, float)) else "?"
+                rate = f" ({u['burn_rate_per_hour']:.2f} {u['unit']}/h)" if isinstance(u["burn_rate_per_hour"], (int, float)) else ""
+                print(f"{pid}: {rem} {u['unit']}{rate}")
+    return 0
+
+
+def _update_model_entry(
+    status: dict[str, Any],
+    rid: str,
+    patch: dict[str, Any],
+    sync_bridge: bool = True,
+) -> dict[str, Any]:
+    models = status.setdefault("models", {})
+    current = dict(models.get(rid) or {})
+    current.update(patch)
+    models[rid] = current
+    return save_cloud_status(status, sync_bridge=sync_bridge)
+
+
+def cmd_use(args: argparse.Namespace) -> int:
+    catalog = load_catalog()
+    rid = args.recipe
+
+    if rid == "best":
+        kind = args.kind or "text"
+        entries = _refresh_list(catalog, load_cloud_status())
+        pick = next((e for e in entries if e["kind"] == kind and e["available"] and e["best"]), None)
+        if not pick:
+            pick = next((e for e in entries if e["kind"] == kind and e["available"]), None)
+        if not pick:
+            print(f"Error: No available cloud recipe for kind '{kind}'", file=sys.stderr)
+            return 1
+        rid = pick["id"]
+
+    recipe = catalog.recipes.get(rid)
+    if not recipe:
+        print(f"Error: Unknown cloud recipe '{rid}'", file=sys.stderr)
+        return 1
+
+    targets = catalog.targets_for(rid, provider=args.provider)
+    if not targets:
+        print(f"Error: Recipe '{rid}' has no target for provider '{args.provider}'", file=sys.stderr)
+        return 1
+    target = targets[0]
+
+    runtime_id = str(recipe.get("runtime", ""))
+    runtime = catalog.runtimes.get(runtime_id)
+    if not runtime:
+        print(f"Error: Unknown runtime '{runtime_id}' for recipe '{rid}'", file=sys.stderr)
+        return 1
+
+    if args.detach:
+        cmd = [sys.executable, str(Path(__file__).resolve()), "use", rid]
+        if args.provider:
+            cmd += ["--provider", args.provider]
+        if args.idle_stop_minutes is not None:
+            cmd += ["--idle-stop-minutes", str(args.idle_stop_minutes)]
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return 0
+
+    provider_id = str(target["provider"])
+    gpu = str(target["gpu"])
+    driver = get_driver(provider_id)
+    variant = catalog.default_variant(recipe)
+    measured = catalog.measurement_for(target)
+    local_port = int((recipe.get("tunnel") or {}).get("local_port") or runtime.get("port") or 18100)
+    remote_port = int(runtime.get("port") or local_port)
+    idle_mins = (
+        args.idle_stop_minutes
+        if args.idle_stop_minutes is not None
+        else int((recipe.get("tunnel") or {}).get("idle_stop_minutes", 15))
+    )
+    kind = catalog.recipe_kind(recipe)
+    endpoint = f"http://127.0.0.1:{local_port}" if kind in ("image", "video", "music") else f"http://127.0.0.1:{local_port}/v1"
+
+    status = load_cloud_status()
+    now_ms = int(time.time() * 1000)
+    base_entry: dict[str, Any] = {
+        "recipe": rid,
+        "name": str(recipe.get("name", rid)),
+        "kind": kind,
+        "edit": bool(recipe.get("edit", False)),
+        "vocals": bool(recipe.get("vocals", True)) if kind == "music" else False,
+        "vendor": str(recipe.get("vendor", provider_id)),
+        "runtime": runtime_id,
+        "provider": provider_id,
+        "gpu": gpu,
+        "cost_rate": target.get("cost_rate"),
+        "cost_unit": str(target.get("cost_unit", "CU/h")),
+        "ctx": variant.get("ctx"),
+        "memory_gib": measured.get("memory_gib", variant.get("peak_gpu_gib")),
+        "decode_tok_s": measured.get("decode_tok_s"),
+        "reasoning": bool(recipe.get("reasoning", False)),
+        "input": list(recipe.get("input") or ["text"]),
+        "port": local_port,
+        "endpoint": endpoint,
+        "unit": "activating",
+        "phase": "allocating",
+        "progress": 0.05,
+        "error": "",
+        "runner_pid": os.getpid(),
+        "log_path": str(cloud_state_dir() / "logs" / f"{rid}.log"),
+        "since_ms": now_ms,
+        "expected_load_seconds": int(target.get("cold_start_s", 600)),
+        "expected_stop_seconds": 10,
+        "idle_stop_minutes": idle_mins,
+        "observed": {
+            "decode_tok_s": measured.get("decode_tok_s"),
+            "prefill_tok_s": measured.get("prefill_tok_s"),
+            "ram_used_gib": measured.get("memory_gib", variant.get("peak_gpu_gib")),
+        },
+    }
+    status = _update_model_entry(status, rid, base_entry)
+
+    def on_progress(phase: str, frac: float | None, detail: str) -> None:
+        nonlocal status
+        status = _update_model_entry(
+            status,
+            rid,
+            {"unit": "activating", "phase": phase, "progress": frac, "phase_detail": detail},
+        )
+
+    def on_target_switch(cand: dict[str, Any], round_idx: int, idx: int) -> None:
+        nonlocal status
+        cand_provider = str(cand["provider"])
+        cand_gpu = str(cand["gpu"])
+        detail = (
+            f"Retrying {cand_provider.upper()} {cand_gpu}"
+            if idx == 0 and round_idx > 0
+            else f"Falling back to {cand_provider.upper()} {cand_gpu}"
+        )
+        status = _update_model_entry(
+            status,
+            rid,
+            {
+                "provider": cand_provider,
+                "gpu": cand_gpu,
+                "cost_rate": cand.get("cost_rate"),
+                "cost_unit": str(cand.get("cost_unit", "CU/h")),
+                "phase_detail": detail,
+            },
+        )
+
+    session = None
+    try:
+        _, api_key = ensure_api_key()
+        session, driver, provider_id, gpu = _allocate_with_wait(
+            targets=targets,
+            rid=rid,
+            on_target_switch=on_target_switch,
+            on_progress=on_progress,
+        )
+        status = _update_model_entry(status, rid, {"session_id": session.session_id, "log_path": session.log_path})
+
+        bootstrap_recipe = dict(recipe)
+        bootstrap_recipe["_idle_stop_minutes"] = idle_mins
+        driver.bootstrap(session, runtime, bootstrap_recipe, api_key=api_key, on_progress=on_progress)
+
+        internal_port = _find_free_port()
+        tunnel = driver.open_tunnel(session, remote_port=remote_port, local_port=internal_port)
+        session.internal_tunnel_port = internal_port
+        session.local_port = local_port
+
+        # Spawn watchdog process in background to keep local_port active and auto-stop on idle.
+        wd_proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "_watchdog",
+                rid,
+                "--listen-port",
+                str(local_port),
+                "--target-port",
+                str(internal_port),
+                "--idle-stop-minutes",
+                str(idle_mins),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+        status["last"] = rid
+        status = _update_model_entry(
+            status,
+            rid,
+            {
+                "unit": "active",
+                "phase": "ready",
+                "progress": 1.0,
+                "error": "",
+                "tunnel_pid": tunnel.pid,
+                "watchdog_pid": wd_proc.pid,
+                "internal_port": internal_port,
+                "since_ms": int(time.time() * 1000),
+            },
+        )
+        _refresh_list(catalog, status)
+        if kind in ("image", "video"):
+            click_cmd = ["fantasi"]
+            hint = "Click to open Fantasi."
+        elif kind == "music":
+            click_cmd = ["flowtunes"]
+            hint = "Click to open Flowtunes."
+        else:
+            click_cmd = ["omarchy-launch-tui", "--app-id=org.omarchy.agent", str(ENGINE_DIR / "launch_agent.sh"), rid]
+            hint = "Click to open agent."
+        _notify(
+            f"{base_entry['name']} ready",
+            f"Cloud GPU ({provider_id.upper()} {gpu}) active. {hint}",
+            urgency="normal",
+            exec_cmd=click_cmd,
+            sticky=True,
+            image=_provider_icon_path(provider_id),
+        )
+        print(f"Ready: {rid} at {endpoint} (auto-stop after {idle_mins} min idle)")
+        return 0
+    except Exception as exc:
+        err = " ".join(str(exc).split())
+        if len(err) > 100:
+            err = err[:97] + "..."
+        if session:
+            try:
+                driver.stop(session.session_id)
+            except Exception:
+                pass
+        _update_model_entry(
+            status,
+            rid,
+            {"unit": "failed", "phase": "failed", "error": err, "since_ms": None},
+        )
+        _notify(
+            f"{base_entry['name']} failed",
+            err,
+            urgency="critical",
+            glyph="󰀪",
+            image=_provider_icon_path(provider_id),
+            exec_cmd=[
+                "omarchy-launch-floating-terminal-with-presentation",
+                f"python3 -B {str(Path(__file__).resolve())} logs {rid}",
+            ],
+        )
+        print(f"Error: {err}", file=sys.stderr)
+        return 1
+
+
+def _stop_one(rid: str, status: dict[str, Any]) -> None:
+    entry = (status.get("models") or {}).get(rid)
+    if not isinstance(entry, dict):
+        return
+    status = _update_model_entry(status, rid, {"unit": "deactivating", "since_ms": int(time.time() * 1000)})
+
+    for pid_key in ("runner_pid", "watchdog_pid", "tunnel_pid"):
+        pid = entry.get(pid_key)
+        if isinstance(pid, int) and pid > 0 and pid != os.getpid():
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+    session_id = entry.get("session_id")
+    provider_id = entry.get("provider")
+    if session_id and provider_id:
+        try:
+            get_driver(str(provider_id)).stop(str(session_id))
+        except Exception:
+            pass
+
+    _update_model_entry(
+        status,
+        rid,
+        {
+            "unit": "inactive",
+            "phase": "stopped",
+            "progress": None,
+            "runner_pid": None,
+            "tunnel_pid": None,
+            "watchdog_pid": None,
+            "session_id": None,
+            "since_ms": None,
+        },
+    )
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    catalog = load_catalog()
+    status = load_cloud_status()
+    targets = args.recipes or [
+        rid
+        for rid, m in (status.get("models") or {}).items()
+        if isinstance(m, dict) and m.get("unit") in ("active", "activating")
+    ]
+    for rid in targets:
+        _stop_one(rid, status)
+    _refresh_list(catalog, load_cloud_status())
+    return 0
+
+
+def cmd_remove(args: argparse.Namespace) -> int:
+    catalog = load_catalog()
+    status = load_cloud_status()
+    _stop_one(args.recipe, status)
+    status = load_cloud_status()
+    (status.get("models") or {}).pop(args.recipe, None)
+    if status.get("last") == args.recipe:
+        status["last"] = None
+    save_cloud_status(status)
+    _refresh_list(catalog, status)
+    return 0
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    status = load_cloud_status()
+    entry = (status.get("models") or {}).get(args.recipe) or {}
+    printed = False
+    log_path = entry.get("log_path") or str(cloud_state_dir() / "logs" / f"{args.recipe}.log")
+    if log_path and Path(log_path).is_file():
+        lines = Path(log_path).read_text(encoding="utf-8", errors="replace").splitlines()
+        if lines:
+            print("\n".join(lines[-args.lines :]))
+            printed = True
+    if not printed:
+        err = str(entry.get("error") or "").strip()
+        if err:
+            print(f"Last error: {err}")
+            printed = True
+        colab_log = Path.home() / ".config" / "colab-cli" / "colab.log"
+        if colab_log.is_file():
+            tail = colab_log.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
+            if tail:
+                print("\n--- ~/.config/colab-cli/colab.log ---")
+                print("\n".join(tail))
+                printed = True
+    if not printed:
+        print(f"No logs found yet for {args.recipe}.")
+    return 0
+
+
+def cmd_overlay(args: argparse.Namespace) -> int:
+    status = load_cloud_status()
+    rid = args.recipe or status.get("last")
+    if not rid:
+        print("Error: No active cloud model", file=sys.stderr)
+        return 1
+    try:
+        if args.harness == "pi":
+            path, provider, model = write_pi_overlay(rid, status)
+        elif args.harness == "opencode":
+            path, provider, model = write_opencode_overlay(rid, status)
+        else:
+            print(f"Error: Unsupported harness '{args.harness}'", file=sys.stderr)
+            return 1
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print(path)
+    print(provider)
+    print(model)
+    return 0
+
+
+def cmd_hold(args: argparse.Namespace) -> int:
+    hold_dir = cloud_state_dir() / "holds" / args.recipe
+    hold_dir.mkdir(parents=True, exist_ok=True)
+    marker = hold_dir / str(os.getpid())
+    marker.write_text(str(os.getpid()), encoding="utf-8")
+    try:
+        sys.stdin.read()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            marker.unlink()
+        except OSError:
+            pass
+    return 0
+
+
+def cmd_watchdog(args: argparse.Namespace) -> int:
+    status = load_cloud_status()
+    entry = (status.get("models") or {}).get(args.recipe) or {}
+    name = str(entry.get("name") or args.recipe)
+    kind = str(entry.get("kind") or "text")
+    hold_dir = cloud_state_dir() / "holds" / args.recipe
+    local_status_path = local_state_dir() / "status.json"
+    last_local_mtime = [0.0]
+
+    def keep_bridge_synced() -> None:
+        # Fantasi/Flowtunes run `omarchy-models refresh --quiet` on open, which
+        # overwrites agent-local/status.json. Re-merge immediately if our entry vanished.
+        if kind not in ("image", "video", "music"):
+            return
+        try:
+            mtime = local_status_path.stat().st_mtime
+        except OSError:
+            mtime = -1.0
+        if mtime == last_local_mtime[0]:
+            return
+        try:
+            data = json.loads(local_status_path.read_text(encoding="utf-8")) if local_status_path.is_file() else {}
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        if args.recipe not in (data.get("models") or {}):
+            sync_agent_local_bridge(load_cloud_status())
+        try:
+            last_local_mtime[0] = local_status_path.stat().st_mtime
+        except OSError:
+            pass
+
+    provider_id = str(entry.get("provider") or "colab")
+    provider_icon = _provider_icon_path(provider_id)
+
+    def handle_warn(remaining_s: float) -> None:
+        mins = max(1, int(round(remaining_s / 60.0)))
+        _notify(
+            f"{name} idle — stopping soon",
+            f"No requests received. GPU will shut down in {mins} min to save units.",
+            image=provider_icon,
+        )
+
+    def handle_idle() -> None:
+        _notify(
+            f"{name} stopped (idle)",
+            "Cloud GPU was shut down automatically after inactivity.",
+            image=provider_icon,
+        )
+        _stop_one(args.recipe, load_cloud_status())
+
+    proxy = IdleWatchdogProxy(
+        listen_port=args.listen_port,
+        target_port=args.target_port,
+        recipe_name=name,
+        idle_timeout_s=float(args.idle_stop_minutes) * 60.0,
+        on_idle=handle_idle,
+        on_warn=handle_warn,
+        on_tick=keep_bridge_synced,
+        hold_dir=hold_dir,
+    )
+
+    def _sigterm(_signum: int, _frame: Any) -> None:
+        proxy.stop()
+
+    signal.signal(signal.SIGTERM, _sigterm)
+    signal.signal(signal.SIGINT, _sigterm)
+    proxy.start()
+    proxy.wait()
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="omarchy-cloud", description="Run open AI models on on-demand cloud GPUs")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_login = sub.add_parser("login", help="Authenticate with a cloud GPU provider")
+    p_login.add_argument("provider", nargs="?", default="colab")
+    p_login.set_defaults(func=cmd_login)
+
+    p_list = sub.add_parser("list", help="List cloud recipes and availability")
+    p_list.add_argument("--json", action="store_true")
+    p_list.set_defaults(func=cmd_list)
+
+    p_status = sub.add_parser("status", help="Show configured and active cloud models")
+    p_status.add_argument("--json", action="store_true")
+    p_status.set_defaults(func=cmd_status)
+
+    p_usage = sub.add_parser("usage", help="Query provider compute unit balance and sessions")
+    p_usage.add_argument("provider", nargs="?", default=None)
+    p_usage.add_argument("--json", action="store_true")
+    p_usage.set_defaults(func=cmd_usage)
+
+    p_use = sub.add_parser("use", help="Provision a cloud GPU and start a model recipe")
+    p_use.add_argument("recipe")
+    p_use.add_argument("kind", nargs="?", default=None)
+    p_use.add_argument("--provider", default=None)
+    p_use.add_argument("--detach", action="store_true")
+    p_use.add_argument("--idle-stop-minutes", type=int, default=None)
+    p_use.set_defaults(func=cmd_use)
+
+    p_start = sub.add_parser("start", help="Alias for use")
+    p_start.add_argument("recipe")
+    p_start.add_argument("kind", nargs="?", default=None)
+    p_start.add_argument("--provider", default=None)
+    p_start.add_argument("--detach", action="store_true")
+    p_start.add_argument("--idle-stop-minutes", type=int, default=None)
+    p_start.set_defaults(func=cmd_use)
+
+    p_stop = sub.add_parser("stop", help="Stop running cloud GPU models")
+    p_stop.add_argument("recipes", nargs="*")
+    p_stop.set_defaults(func=cmd_stop)
+
+    p_rm = sub.add_parser("remove", help="Stop and remove a cloud model from the panel")
+    p_rm.add_argument("recipe")
+    p_rm.set_defaults(func=cmd_remove)
+
+    p_logs = sub.add_parser("logs", help="Show cloud model logs")
+    p_logs.add_argument("-n", "--lines", type=int, default=100)
+    p_logs.add_argument("recipe")
+    p_logs.set_defaults(func=cmd_logs)
+
+    p_ov = sub.add_parser("overlay", help="Generate launch overlay for pi or opencode")
+    p_ov.add_argument("harness", choices=["pi", "opencode"])
+    p_ov.add_argument("recipe", nargs="?", default=None)
+    p_ov.set_defaults(func=cmd_overlay)
+
+    p_hold = sub.add_parser("hold", help="Hold a cloud model as in use until stdin closes")
+    p_hold.add_argument("recipe")
+    p_hold.set_defaults(func=cmd_hold)
+
+    p_wd = sub.add_parser("_watchdog", help=argparse.SUPPRESS)
+    p_wd.add_argument("recipe")
+    p_wd.add_argument("--listen-port", type=int, required=True)
+    p_wd.add_argument("--target-port", type=int, required=True)
+    p_wd.add_argument("--idle-stop-minutes", type=int, default=15)
+    p_wd.set_defaults(func=cmd_watchdog)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

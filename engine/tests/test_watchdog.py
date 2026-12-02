@@ -1,0 +1,94 @@
+import socket
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from engine.watchdog import IdleWatchdogProxy
+
+
+def _start_echo_server() -> tuple[socket.socket, int]:
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    port = int(srv.getsockname()[1])
+
+    def run() -> None:
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                break
+            with conn:
+                data = conn.recv(4096)
+                if data:
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+
+    threading.Thread(target=run, daemon=True).start()
+    return srv, port
+
+
+class TestWatchdog(unittest.TestCase):
+    def test_proxy_forwards_and_triggers_idle_callback(self) -> None:
+        upstream, up_port = _start_echo_server()
+        warned = threading.Event()
+        idled = threading.Event()
+
+        proxy = IdleWatchdogProxy(
+            listen_port=0,
+            target_port=up_port,
+            recipe_name="GLM-5.3 Flash",
+            idle_timeout_s=0.4,
+            warn_before_s=0.2,
+            on_warn=lambda _rem: warned.set(),
+            on_idle=lambda: idled.set(),
+            poll_interval_s=0.05,
+        )
+        try:
+            port = proxy.start()
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as cli:
+                cli.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                resp = cli.recv(4096)
+                self.assertIn(b"200 OK", resp)
+
+            self.assertTrue(warned.wait(timeout=2.0), "Expected idle warning callback")
+            self.assertTrue(idled.wait(timeout=2.0), "Expected idle stop callback")
+            self.assertTrue(proxy.triggered_idle)
+        finally:
+            proxy.stop()
+            upstream.close()
+
+    def test_hold_marker_pauses_idle_shutdown(self) -> None:
+        upstream, up_port = _start_echo_server()
+        idled = threading.Event()
+        with tempfile.TemporaryDirectory() as tmp:
+            hold_dir = Path(tmp)
+            marker = hold_dir / "12345"
+            marker.write_text("12345", encoding="utf-8")
+
+            proxy = IdleWatchdogProxy(
+                listen_port=0,
+                target_port=up_port,
+                recipe_name="FLUX.2",
+                idle_timeout_s=0.25,
+                warn_before_s=0.1,
+                on_warn=lambda _rem: None,
+                on_idle=lambda: idled.set(),
+                hold_dir=hold_dir,
+                poll_interval_s=0.05,
+            )
+            try:
+                proxy.start()
+                time.sleep(0.35)
+                self.assertFalse(idled.is_set(), "Hold marker should prevent idle shutdown")
+                marker.unlink()
+                self.assertTrue(idled.wait(timeout=1.5), "Should shut down once hold is released")
+            finally:
+                proxy.stop()
+                upstream.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

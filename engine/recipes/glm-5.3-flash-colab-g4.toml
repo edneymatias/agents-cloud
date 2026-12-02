@@ -1,0 +1,42 @@
+# GLM-5.3-Flash (321B MoE, EXL3 2.51 bpw) on Google Colab G4 (RTX PRO 6000 Blackwell 96 GB).
+# Based on alesha-pro/tools/colab-g4-glm53: OpenAI /v1 + Anthropic /v1/messages with tool calls,
+# thinking, and vision at ~102 tok/s decode.
+name = "GLM-5.3 Flash"
+vendor = "zai"
+kind = "text"
+runtime = "exl3-maya-dflash2"
+architecture = "moe"
+reasoning = true
+input = ["text", "image"]
+download_gib = 98.1
+
+[[target]]
+provider = "colab"
+gpu = "G4"
+cost_rate = 10.05
+cost_unit = "CU/h"
+cold_start_s = 600
+warm_start_s = 22
+measured = "measurements/glm-5.3-flash-colab-g4.toml"
+
+[[artifacts]]
+repo = "MikeRoz/GLM-5.3-Flash-Uncensored-2.51bpw-h6-exl3"
+files = ["*.safetensors", "*.json", "*.jinja"]
+
+[[variant]]
+id = "2.51bpw"
+default = true
+ctx = 131072
+peak_gpu_gib = 98.1
+
+[[variant]]
+id = "3.05bpw"
+ctx = 131072
+peak_gpu_gib = 117.5
+
+[tunnel]
+local_port = 18100
+idle_stop_minutes = 15
+
+[server]
+args = ["--context", "131072", "--max-tokens", "16384"]

@@ -1,0 +1,53 @@
+# Qwen3 14B (Q4_K_M ~9.5 GB) on Google Colab T4 (16 GB) via prebuilt Ollama CUDA.
+# Fast ~35s cold start (zero C++ compilation) and ultra-low 1.96 CU/h burn rate.
+name = "Qwen3 14B"
+vendor = "qwen"
+kind = "text"
+runtime = "ollama-x86-cuda"
+architecture = "dense"
+reasoning = true
+input = ["text"]
+download_gib = 9.0
+
+[[target]]
+provider = "colab"
+gpu = "T4"
+cost_rate = 1.96
+cost_unit = "CU/h"
+cold_start_s = 45
+warm_start_s = 10
+measured = "measurements/qwen3-14b-colab-t4.toml"
+
+[[target]]
+provider = "colab"
+gpu = "L4"
+cost_rate = 4.82
+cost_unit = "CU/h"
+cold_start_s = 45
+warm_start_s = 10
+measured = "measurements/qwen3-14b-colab-t4.toml"
+
+[[target]]
+provider = "colab"
+gpu = "A100"
+cost_rate = 11.77
+cost_unit = "CU/h"
+cold_start_s = 45
+warm_start_s = 10
+measured = "measurements/qwen3-14b-colab-t4.toml"
+
+[[artifacts]]
+repo = "unsloth/Qwen3-14B-GGUF"
+quant = "Q4_K_M"
+files = ["Qwen3-14B-Q4_K_M.gguf"]
+model = "Qwen3-14B-Q4_K_M.gguf"
+
+[[variant]]
+id = "q4_k_m"
+default = true
+ctx = 32768
+peak_gpu_gib = 10.5
+
+[tunnel]
+local_port = 18100
+idle_stop_minutes = 15

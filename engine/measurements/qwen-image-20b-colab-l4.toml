@@ -1,0 +1,3 @@
+provider = "colab"
+gpu = "L4"
+memory_gib = 19.5

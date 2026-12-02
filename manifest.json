@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "id": "matias.agents-cloud",
+  "name": "Agents Cloud",
+  "version": "0.1.0",
+  "author": "Edney Matias",
+  "license": "MIT",
+  "description": "Drop-in fork of Omarchy Agents adding on-demand cloud GPU model recipes (Google Colab, extensible to RunPod/AWS/DO) with live CU metering and idle auto-stop.",
+  "kinds": ["bar-widget"],
+  "activation": "on-demand",
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Agents Cloud",
+    "description": "Usage, limits, local models, and on-demand cloud GPU recipes in one native Omarchy bar panel.",
+    "category": "AI",
+    "aliases": ["agents-cloud", "cloud-models"],
+    "allowMultiple": false,
+    "defaults": {
+      "providers": {
+        "claude": { "enabled": true },
+        "codex": { "enabled": true },
+        "grok": { "enabled": true },
+        "kimi": { "enabled": true },
+        "cursor": { "enabled": true },
+        "grokbot": { "enabled": true },
+        "copilot": { "enabled": true },
+        "muse": { "enabled": true },
+        "agy": { "enabled": true },
+        "kimchi": { "enabled": true },
+        "hermes": { "enabled": true },
+        "devin": { "enabled": true },
+        "vibe": { "enabled": true },
+        "qwen": { "enabled": true },
+        "opencode": { "enabled": true },
+        "zai": { "enabled": true },
+        "ollama": { "enabled": true },
+        "minimax": { "enabled": true },
+        "openrouter": { "enabled": true },
+        "deepseek": { "enabled": true },
+        "fireworks": { "enabled": true },
+        "synthetic": { "enabled": true },
+        "local": { "enabled": true },
+        "colab": { "enabled": true }
+      },
+      "refreshIntervalSec": 900,
+      "cloudIdleStopMinutes": 15,
+      "cloudUsageRefreshSec": 300,
+      "syncMode": "Off",
+      "syncDir": "",
+      "syncFileName": "",
+      "syncDeviceId": ""
+    },
+    "schema": [
+      { "key": "refreshIntervalSec", "type": "integer", "label": "Refresh interval (seconds)", "min": 30, "max": 3600, "step": 30, "defaultValue": 900 },
+      { "key": "cloudIdleStopMinutes", "type": "integer", "label": "Cloud GPU idle auto-stop (minutes)", "min": 5, "max": 240, "step": 5, "defaultValue": 15, "description": "Automatically shut down an idle cloud GPU after this many minutes without requests." },
+      { "key": "cloudUsageRefreshSec", "type": "integer", "label": "Cloud usage refresh (seconds)", "min": 60, "max": 3600, "step": 60, "defaultValue": 300 },
+      { "key": "syncMode", "type": "enum", "label": "Synced aggregation", "options": ["Off", "On"], "defaultValue": "Off", "description": "When On, write this machine's local usage snapshot and merge snapshots from other machines." },
+      { "key": "syncDir", "type": "path", "label": "Sync folder", "defaultValue": "", "description": "A folder synced by Syncthing, Dropbox, rsync, etc." },
+      { "key": "syncFileName", "type": "string", "label": "Snapshot file name", "defaultValue": "", "description": "Optional. Defaults to <hostname>.json. Use a different file name on each machine, such as laptop.json or desktop.json." },
+      { "key": "syncDeviceId", "type": "string", "label": "Device id", "defaultValue": "", "description": "Optional stable device name used inside synced aggregate snapshots." }
+    ]
+  }
+}

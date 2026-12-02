@@ -1,0 +1,99 @@
+# acestep.cpp `ace-server` built for x86_64 CUDA (native arch) on Colab L4 / T4 / G4.
+# Exposes api = "acestep" on remote :8085 with ACE_API_KEY so Flowtunes connects directly.
+api = "acestep"
+port = 8085
+gpus = ["L4", "T4", "A100", "G4"]
+cache_bin = "/content/omarchy-cloud/acestep/bin/ace-server"
+
+bootstrap_script = """
+export PATH="/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+WORK_DIR="/content/omarchy-cloud/acestep"
+MODELS_DIR="$WORK_DIR/models"
+mkdir -p "$MODELS_DIR" "$WORK_DIR/bin"
+cd "$WORK_DIR"
+
+if ! python3 -c "import huggingface_hub" 2>/dev/null; then
+  pip -q install -U huggingface_hub
+fi
+
+if [ -x "$WORK_DIR/bin/ace-server" ] && ldd "$WORK_DIR/bin/ace-server" 2>/dev/null | grep -q "not found"; then
+  echo "Cached ace-server has missing shared libraries; rebuilding statically..."
+  rm -f "$WORK_DIR/bin/ace-server"
+fi
+
+if [ ! -x "$WORK_DIR/bin/ace-server" ]; then
+  if ! command -v ninja >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
+    apt-get -qq update
+    apt-get -qq install -y ninja-build cmake build-essential
+  fi
+  CUDA_DIR="/usr/local/cuda"
+  if [ ! -x "$CUDA_DIR/bin/nvcc" ]; then
+    CUDA_DIR="$(dirname "$(dirname "$(command -v nvcc 2>/dev/null || find /usr/local -maxdepth 3 -name nvcc 2>/dev/null | head -n1)")")"
+  fi
+  if [ ! -x "$CUDA_DIR/bin/nvcc" ]; then
+    echo "nvcc not found on remote VM" >&2
+    exit 42
+  fi
+  export PATH="$CUDA_DIR/bin:$PATH"
+  mkdir -p "$WORK_DIR/src"
+  if [ ! -d "$WORK_DIR/src/acestep.cpp" ]; then
+    git clone --depth 1 --recursive https://github.com/ServeurpersoCom/acestep.cpp.git "$WORK_DIR/src/acestep.cpp"
+  fi
+  cmake -G Ninja -S "$WORK_DIR/src/acestep.cpp" -B "$WORK_DIR/build" \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DGGML_CUDA=ON \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CUDA_ARCHITECTURES=native \
+    -DCMAKE_CUDA_COMPILER="$CUDA_DIR/bin/nvcc" \
+    -DCUDAToolkit_ROOT="$CUDA_DIR"
+  cmake --build "$WORK_DIR/build" --target ace-server -j "$(nproc)"
+  ACE_BIN="$(find "$WORK_DIR/build" -maxdepth 2 -type f -name ace-server -executable | head -n1)"
+  cp "$ACE_BIN" "$WORK_DIR/bin/ace-server"
+fi
+
+env HF_XET_HIGH_PERFORMANCE=1 HF_HUB_DISABLE_PROGRESS_BARS=1 python3 - <<'PY'
+import json, os
+from huggingface_hub import hf_hub_download
+
+models_dir = "/content/omarchy-cloud/acestep/models"
+artifacts = json.loads(os.environ["OMARCHY_CLOUD_ARTIFACTS_JSON"])
+for art in artifacts:
+    for fname in art.get("files", []):
+        hf_hub_download(
+            repo_id=art["repo"],
+            filename=fname,
+            revision=art.get("revision"),
+            local_dir=models_dir,
+        )
+PY
+
+pkill -f "ace-server" 2>/dev/null || true
+sleep 1
+
+nohup "$WORK_DIR/bin/ace-server" \
+  --host 127.0.0.1 \
+  --port "${OMARCHY_CLOUD_PORT}" \
+  --models "$MODELS_DIR" \
+  > "$WORK_DIR/server.log" 2>&1 < /dev/null &
+srv_pid=$!
+
+for _ in $(seq 1 90); do
+  if ! kill -0 "$srv_pid" 2>/dev/null; then
+    tail -n 40 "$WORK_DIR/server.log" >&2 || true
+    exit 42
+  fi
+  if curl -fsS -H "Authorization: Bearer ${ACE_API_KEY}" "http://127.0.0.1:${OMARCHY_CLOUD_PORT}/health" >/dev/null 2>&1 || \
+     curl -fsS "http://127.0.0.1:${OMARCHY_CLOUD_PORT}/health" >/dev/null 2>&1 || \
+     curl -fsS "http://127.0.0.1:${OMARCHY_CLOUD_PORT}/props" >/dev/null 2>&1; then
+    echo "ace-server ready on 127.0.0.1:${OMARCHY_CLOUD_PORT}"
+    exit 0
+  fi
+  sleep 2
+done
+echo "Timed out waiting for ace-server on port ${OMARCHY_CLOUD_PORT}" >&2
+tail -n 40 "$WORK_DIR/server.log" >&2 || true
+exit 42
+"""
+
+[inputs]
+key = { env = "ACE_API_KEY" }

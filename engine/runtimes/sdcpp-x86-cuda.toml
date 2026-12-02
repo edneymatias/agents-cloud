@@ -1,0 +1,108 @@
+# stable-diffusion.cpp `sd-server` built for x86_64 CUDA (native arch) on Colab L4 / T4 / G4.
+# Exposes api = "sdcpp" on remote :1234 with SD_API_KEY so Fantasi connects directly.
+api = "sdcpp"
+port = 1234
+gpus = ["L4", "T4", "A100", "G4"]
+cache_bin = "/content/omarchy-cloud/sdcpp/bin/sd-server"
+
+bootstrap_script = """
+export PATH="/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+WORK_DIR="/content/omarchy-cloud/sdcpp"
+MODELS_DIR="$WORK_DIR/models"
+mkdir -p "$MODELS_DIR" "$WORK_DIR/bin"
+cd "$WORK_DIR"
+
+if ! python3 -c "import huggingface_hub" 2>/dev/null; then
+  pip -q install -U huggingface_hub
+fi
+
+if [ ! -x "$WORK_DIR/bin/sd-server" ]; then
+  if ! command -v ninja >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
+    apt-get -qq update
+    apt-get -qq install -y ninja-build cmake build-essential
+  fi
+  CUDA_DIR="/usr/local/cuda"
+  if [ ! -x "$CUDA_DIR/bin/nvcc" ]; then
+    CUDA_DIR="$(dirname "$(dirname "$(command -v nvcc 2>/dev/null || find /usr/local -maxdepth 3 -name nvcc 2>/dev/null | head -n1)")")"
+  fi
+  if [ ! -x "$CUDA_DIR/bin/nvcc" ]; then
+    echo "nvcc not found on remote VM" >&2
+    exit 42
+  fi
+  export PATH="$CUDA_DIR/bin:$PATH"
+  mkdir -p "$WORK_DIR/src"
+  if [ ! -d "$WORK_DIR/src/stable-diffusion.cpp" ]; then
+    git clone --depth 1 --recursive https://github.com/leejet/stable-diffusion.cpp.git "$WORK_DIR/src/stable-diffusion.cpp"
+  fi
+  cmake -G Ninja -S "$WORK_DIR/src/stable-diffusion.cpp" -B "$WORK_DIR/build" \
+    -DSD_CUDA=ON \
+    -DSD_CUDA_CUTLASS_PATH="" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CUDA_ARCHITECTURES=native \
+    -DCMAKE_CUDA_COMPILER="$CUDA_DIR/bin/nvcc" \
+    -DCUDAToolkit_ROOT="$CUDA_DIR"
+  cmake --build "$WORK_DIR/build" --target sd-server -j "$(nproc)"
+  cp "$WORK_DIR/build/bin/sd-server" "$WORK_DIR/bin/sd-server"
+fi
+
+env HF_XET_HIGH_PERFORMANCE=1 HF_HUB_DISABLE_PROGRESS_BARS=1 python3 - <<'PY'
+import json, os
+from huggingface_hub import hf_hub_download
+
+models_dir = "/content/omarchy-cloud/sdcpp/models"
+artifacts = json.loads(os.environ["OMARCHY_CLOUD_ARTIFACTS_JSON"])
+paths = {}
+for art in artifacts:
+    for fname in art.get("files", []):
+        local = hf_hub_download(
+            repo_id=art["repo"],
+            filename=fname,
+            revision=art.get("revision"),
+            local_dir=models_dir,
+        )
+        for role in ("model", "text_encoder", "clip_l", "t5xxl", "vae", "audio_vae", "lora"):
+            if art.get(role) == fname:
+                paths[role] = local
+with open(os.path.join(models_dir, "paths.json"), "w") as fh:
+    json.dump(paths, fh)
+PY
+
+MODEL_PATH=$(python3 -c 'import json; print(json.load(open("/content/omarchy-cloud/sdcpp/models/paths.json")).get("model",""))')
+LLM_PATH=$(python3 -c 'import json; print(json.load(open("/content/omarchy-cloud/sdcpp/models/paths.json")).get("text_encoder",""))')
+CLIP_L_PATH=$(python3 -c 'import json; print(json.load(open("/content/omarchy-cloud/sdcpp/models/paths.json")).get("clip_l",""))')
+T5XXL_PATH=$(python3 -c 'import json; print(json.load(open("/content/omarchy-cloud/sdcpp/models/paths.json")).get("t5xxl",""))')
+VAE_PATH=$(python3 -c 'import json; print(json.load(open("/content/omarchy-cloud/sdcpp/models/paths.json")).get("vae",""))')
+
+pkill -f "sd-server" 2>/dev/null || true
+sleep 1
+
+ARGS=(--listen-ip 127.0.0.1 --listen-port "${OMARCHY_CLOUD_PORT}" --diffusion-model "$MODEL_PATH")
+[ -n "$LLM_PATH" ] && ARGS+=(--llm "$LLM_PATH")
+[ -n "$CLIP_L_PATH" ] && ARGS+=(--clip_l "$CLIP_L_PATH")
+[ -n "$T5XXL_PATH" ] && ARGS+=(--t5xxl "$T5XXL_PATH")
+[ -n "$VAE_PATH" ] && ARGS+=(--vae "$VAE_PATH")
+# shellcheck disable=SC2206
+EXTRA=(${OMARCHY_CLOUD_SERVER_ARGS:-})
+nohup "$WORK_DIR/bin/sd-server" "${ARGS[@]}" "${EXTRA[@]}" > "$WORK_DIR/server.log" 2>&1 < /dev/null &
+srv_pid=$!
+
+for _ in $(seq 1 120); do
+  if ! kill -0 "$srv_pid" 2>/dev/null; then
+    tail -n 40 "$WORK_DIR/server.log" >&2 || true
+    exit 42
+  fi
+  if curl -fsS -H "Authorization: Bearer ${SD_API_KEY}" "http://127.0.0.1:${OMARCHY_CLOUD_PORT}/sdcpp/v1/capabilities" >/dev/null 2>&1 || \
+     curl -fsS "http://127.0.0.1:${OMARCHY_CLOUD_PORT}/sdcpp/v1/capabilities" >/dev/null 2>&1 || \
+     curl -fsS "http://127.0.0.1:${OMARCHY_CLOUD_PORT}/v1/models" >/dev/null 2>&1; then
+    echo "sd-server ready on 127.0.0.1:${OMARCHY_CLOUD_PORT}"
+    exit 0
+  fi
+  sleep 2
+done
+echo "Timed out waiting for sd-server on port ${OMARCHY_CLOUD_PORT}" >&2
+tail -n 40 "$WORK_DIR/server.log" >&2 || true
+exit 42
+"""
+
+[inputs]
+key = { env = "SD_API_KEY" }

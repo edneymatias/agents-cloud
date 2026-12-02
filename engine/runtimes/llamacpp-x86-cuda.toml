@@ -1,0 +1,100 @@
+# llama.cpp `llama-server` with CUDA on x86_64 Linux (Colab L4 / A100 / G4).
+# Exposes OpenAI-compatible /v1 API on remote :8090.
+api = "openai"
+port = 8090
+gpus = ["L4", "A100", "G4", "T4"]
+
+bootstrap_script = """
+export PATH="/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+WORK_DIR="/content/omarchy-cloud/llamacpp"
+MODELS_DIR="$WORK_DIR/models"
+mkdir -p "$MODELS_DIR" "$WORK_DIR/bin"
+cd "$WORK_DIR"
+
+if ! python3 -c "import huggingface_hub" 2>/dev/null; then
+  pip -q install -U huggingface_hub
+fi
+
+if [ ! -x "$WORK_DIR/bin/llama-server" ]; then
+  if ! command -v ninja >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
+    apt-get -qq update
+    apt-get -qq install -y ninja-build cmake build-essential libcurl4-openssl-dev
+  fi
+  CUDA_DIR="/usr/local/cuda"
+  if [ ! -x "$CUDA_DIR/bin/nvcc" ]; then
+    CUDA_DIR="$(dirname "$(dirname "$(command -v nvcc 2>/dev/null || find /usr/local -maxdepth 3 -name nvcc 2>/dev/null | head -n1)")")"
+  fi
+  if [ ! -x "$CUDA_DIR/bin/nvcc" ]; then
+    echo "nvcc not found on remote VM" >&2
+    exit 42
+  fi
+  export PATH="$CUDA_DIR/bin:$PATH"
+  if [ ! -d "$WORK_DIR/src/llama.cpp" ]; then
+    git clone --depth 1 https://github.com/ggml-org/llama.cpp.git "$WORK_DIR/src/llama.cpp"
+  fi
+  cmake -G Ninja -S "$WORK_DIR/src/llama.cpp" -B "$WORK_DIR/build" \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DGGML_CUDA=ON \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CUDA_ARCHITECTURES=native \
+    -DCMAKE_CUDA_COMPILER="$CUDA_DIR/bin/nvcc" \
+    -DCUDAToolkit_ROOT="$CUDA_DIR" \
+    -DLLAMA_BUILD_TESTS=OFF \
+    -DLLAMA_BUILD_EXAMPLES=OFF
+  cmake --build "$WORK_DIR/build" --target llama-server -j "$(nproc)"
+  cp "$WORK_DIR/build/bin/llama-server" "$WORK_DIR/bin/llama-server"
+fi
+
+MODEL_PATH=$(env HF_XET_HIGH_PERFORMANCE=1 HF_HUB_DISABLE_PROGRESS_BARS=1 python3 - <<'PY'
+import json, os
+from huggingface_hub import hf_hub_download
+
+models_dir = "/content/omarchy-cloud/llamacpp/models"
+artifacts = json.loads(os.environ["OMARCHY_CLOUD_ARTIFACTS_JSON"])
+chosen = ""
+for art in artifacts:
+    for fname in art.get("files", []):
+        local = hf_hub_download(
+            repo_id=art["repo"],
+            filename=fname,
+            revision=art.get("revision"),
+            local_dir=models_dir,
+        )
+        if art.get("model") == fname or not chosen:
+            chosen = local
+print(chosen)
+PY
+)
+
+pkill -f "llama-server" 2>/dev/null || true
+sleep 1
+
+# shellcheck disable=SC2206
+EXTRA=(${OMARCHY_CLOUD_SERVER_ARGS:-})
+nohup "$WORK_DIR/bin/llama-server" \
+  --host 127.0.0.1 \
+  --port "${OMARCHY_CLOUD_PORT}" \
+  --model "$MODEL_PATH" \
+  --alias "${OMARCHY_CLOUD_RECIPE}" \
+  "${EXTRA[@]}" \
+  > "$WORK_DIR/server.log" 2>&1 < /dev/null &
+srv_pid=$!
+
+for _ in $(seq 1 120); do
+  if ! kill -0 "$srv_pid" 2>/dev/null; then
+    tail -n 40 "$WORK_DIR/server.log" >&2 || true
+    exit 42
+  fi
+  if curl -sf "http://127.0.0.1:${OMARCHY_CLOUD_PORT}/v1/models" >/dev/null 2>&1; then
+    echo "llama-server ready on 127.0.0.1:${OMARCHY_CLOUD_PORT}"
+    exit 0
+  fi
+  sleep 2
+done
+echo "Timed out waiting for llama-server on port ${OMARCHY_CLOUD_PORT}" >&2
+tail -n 40 "$WORK_DIR/server.log" >&2 || true
+exit 42
+"""
+
+[inputs]
+key = { env = "OMARCHY_CLOUD_API_KEY" }
