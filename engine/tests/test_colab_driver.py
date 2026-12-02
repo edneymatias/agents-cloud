@@ -61,17 +61,27 @@ class TestColabDriver(unittest.TestCase):
                 self.assertTrue(handle.session_id.startswith("omarchy-glm-5.3-flash-colab-g4-"))
                 self.assertEqual(run_mock.call_count, 2)
 
-    def test_ensure_installed_runs_uv_tool_install(self) -> None:
-        driver = ColabDriver(cli_bin="colab-missing-test")
-        resolve_seq = [None, "/home/user/.local/bin/colab"]
-        with (
-            mock.patch.object(driver, "_resolve_cli", side_effect=resolve_seq),
-            mock.patch("shutil.which", side_effect=lambda name: "/usr/bin/uv" if name == "uv" else None),
-            mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["uv"], 0)) as run_mock,
-        ):
-            binary = driver.ensure_installed()
-            self.assertEqual(binary, "/home/user/.local/bin/colab")
-            run_mock.assert_called_once_with(["/usr/bin/uv", "tool", "install", "google-colab-cli"])
+    def test_ensure_installed_uses_hash_pinned_lockfile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            venv_dir = Path(tmp) / "colab-venv"
+            lockfile = Path(tmp) / "colab-cli.requirements.txt"
+            lockfile.write_text("google-colab-cli==0.8.0 --hash=sha256:deadbeef\n", encoding="utf-8")
+            driver = ColabDriver(cli_bin="colab-missing-test")
+            resolve_seq = [None, str(venv_dir / "bin" / "colab")]
+            with (
+                mock.patch.object(driver, "_resolve_cli", side_effect=resolve_seq),
+                mock.patch.object(driver, "_venv_dir", return_value=venv_dir),
+                mock.patch.object(driver, "_lockfile_path", return_value=lockfile),
+                mock.patch("shutil.which", side_effect=lambda name: "/usr/bin/uv" if name == "uv" else None),
+                mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["uv"], 0)) as run_mock,
+            ):
+                binary = driver.ensure_installed()
+                self.assertEqual(binary, str(venv_dir / "bin" / "colab"))
+                self.assertEqual(run_mock.call_count, 2)
+                install_cmd = run_mock.call_args_list[1].args[0]
+                self.assertIn("--require-hashes", install_cmd)
+                self.assertIn("--no-deps", install_cmd)
+                self.assertIn(str(lockfile), install_cmd)
 
     def test_bootstrap_backs_off_on_ssh_429(self) -> None:
         from engine.providers.base import SessionHandle

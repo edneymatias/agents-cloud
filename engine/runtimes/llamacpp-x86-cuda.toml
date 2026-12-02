@@ -30,7 +30,11 @@ if [ ! -x "$WORK_DIR/bin/llama-server" ]; then
   fi
   export PATH="$CUDA_DIR/bin:$PATH"
   if [ ! -d "$WORK_DIR/src/llama.cpp" ]; then
-    git clone --depth 1 https://github.com/ggml-org/llama.cpp.git "$WORK_DIR/src/llama.cpp"
+    mkdir -p "$WORK_DIR/src/llama.cpp"
+    git -C "$WORK_DIR/src/llama.cpp" init -q
+    git -C "$WORK_DIR/src/llama.cpp" remote add origin https://github.com/ggml-org/llama.cpp.git
+    git -C "$WORK_DIR/src/llama.cpp" fetch --depth 1 origin 08dc1cea9e96f2f6fab5ba0dcb29d5f2b802090d
+    git -C "$WORK_DIR/src/llama.cpp" checkout --detach FETCH_HEAD
   fi
   cmake -G Ninja -S "$WORK_DIR/src/llama.cpp" -B "$WORK_DIR/build" \
     -DBUILD_SHARED_LIBS=OFF \

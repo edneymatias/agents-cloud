@@ -27,7 +27,11 @@ echo "[2/6] Building Project Maya (CUDA sm_120)..."
 cd /content
 if [ ! -f /content/project-maya/CMakeLists.txt ]; then
   rm -rf /content/project-maya
-  git clone --depth 1 https://github.com/mw00/project-maya.git /content/project-maya
+  mkdir -p /content/project-maya
+  git -C /content/project-maya init -q
+  git -C /content/project-maya remote add origin https://github.com/mw00/project-maya.git
+  git -C /content/project-maya fetch --depth 1 origin aad6b12c57cc3fb9de923529e1efcb40eb8d39d3
+  git -C /content/project-maya checkout --detach FETCH_HEAD
 fi
 cd /content/project-maya
 if [ ! -x /content/project-maya/build/maya ]; then
