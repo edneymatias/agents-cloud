@@ -7,13 +7,6 @@ input = ["text"]
 
 [[target]]
 provider = "colab"
-gpu = "L4"
-cost_rate = 4.82
-cost_unit = "CU/h"
-cold_start_s = 60
-
-[[target]]
-provider = "colab"
 gpu = "A100"
 cost_rate = 11.77
 cost_unit = "CU/h"

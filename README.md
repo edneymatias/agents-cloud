@@ -84,9 +84,9 @@ rm -rf ~/.local/state/omarchy/cloud-models ~/.cache/omarchy/cloud-models ~/.conf
 
 | Category | Model | Runtime | Preferred GPU(s) | App |
 |---|---|---|---|---|
-| **Coding** | **Inkling 2 Mini** | TensorFold (`tensorfold-x86-cuda`) | L4 → A100 → G4 | Pi (`>_`) |
+| **Coding** | **Inkling 2 Mini** | TensorFold (`tensorfold-x86-cuda`) | A100 → G4 | Pi (`>_`) |
 | **Coding** | **Qwen3.8 Flash Next** | TensorFold (`tensorfold-x86-cuda`) | G4 → A100 | Pi (`>_`) |
-| **Coding** | **Qwen3.8 27B** | TensorFold (`tensorfold-x86-cuda`) | L4 → A100 → G4 | Pi (`>_`) |
+| **Coding** | **Qwen3.8 27B** | TensorFold (`tensorfold-x86-cuda`) | A100 → G4 | Pi (`>_`) |
 | **Coding** | **Qwen3-Coder 30B-A3B** | Ollama (`ollama-x86-cuda`) | L4 → A100 → G4 | Pi (`>_`) |
 | **Coding** | **Qwen3 14B** | Ollama (`ollama-x86-cuda`) | T4 → L4 → A100 | Pi (`>_`) |
 | **Fantasi** | **FLUX.1 Dev** | `sd-server` (`sdcpp-x86-cuda`) | L4 → A100 → G4 | Fantasi |

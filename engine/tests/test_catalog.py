@@ -23,7 +23,8 @@ class TestCatalog(unittest.TestCase):
         )
         by_id = {e["id"]: e for e in entries}
         self.assertFalse(by_id["qwen3.8-flash-next-colab"]["available"])
-        self.assertTrue(by_id["inkling-2-mini-colab"]["available"])
+        self.assertFalse(by_id["inkling-2-mini-colab"]["available"])
+        self.assertTrue(by_id["qwen3-coder-30b-colab-l4"]["available"])
         self.assertTrue(by_id["qwen3-14b-colab-t4"]["available"])
         self.assertTrue(by_id["flux2-klein-4b-colab"]["available"])
 
@@ -42,7 +43,8 @@ class TestCatalog(unittest.TestCase):
 
     def test_best_recommendations(self) -> None:
         self.assertTrue(self.catalog.is_best("inkling-2-mini-colab", "colab", "G4"))
-        self.assertTrue(self.catalog.is_best("inkling-2-mini-colab", "colab", "L4"))
+        self.assertTrue(self.catalog.is_best("inkling-2-mini-colab", "colab", "A100"))
+        self.assertTrue(self.catalog.is_best("qwen3-coder-30b-colab-l4", "colab", "L4"))
         self.assertTrue(self.catalog.is_best("qwen3-14b-colab-t4", "colab", "T4"))
         self.assertTrue(self.catalog.is_best("qwen-image-20b-colab", "colab", "G4"))
         self.assertTrue(self.catalog.is_best("ace-step-1.5-turbo-colab", "colab", "G4"))
