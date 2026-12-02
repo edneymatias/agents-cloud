@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "matias.agents-cloud",
   "name": "Agents Cloud",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "author": "Edney Matias",
   "license": "MIT",
   "description": "Drop-in fork of Omarchy Agents adding on-demand cloud GPU model recipes (Google Colab, extensible to RunPod/AWS/DO) with live CU metering and idle auto-stop.",

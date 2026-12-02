@@ -100,6 +100,29 @@ class TestColabDriver(unittest.TestCase):
             self.assertEqual(driver._resolve_cli(), "/usr/bin/true")
             self.assertEqual(driver.ensure_installed(), "/usr/bin/true")
 
+    def test_ensure_installed_aborts_if_cleanup_fails(self) -> None:
+        from engine.providers.base import DriverError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            venv_dir = Path(tmp) / "colab-venv-stale"
+            venv_dir.mkdir(parents=True)
+            lockfile = Path(tmp) / "colab-cli.requirements.txt"
+            lockfile.write_text("google-colab-cli==0.8.0 --hash=sha256:deadbeef\n", encoding="utf-8")
+
+            with mock.patch.dict("os.environ", {"OMARCHY_COLAB_BIN": ""}, clear=False):
+                driver = ColabDriver()
+
+            with (
+                mock.patch.object(driver, "_venv_dir", return_value=venv_dir),
+                mock.patch.object(driver, "_lockfile_path", return_value=lockfile),
+                mock.patch("shutil.rmtree", side_effect=PermissionError("busy")),
+                mock.patch("subprocess.run") as run_mock,
+            ):
+                with self.assertRaises(DriverError):
+                    driver.ensure_installed()
+                run_mock.assert_not_called()
+                self.assertFalse((venv_dir / ".lockfile.sha256").exists())
+
     def test_bootstrap_backs_off_on_ssh_429(self) -> None:
         from engine.providers.base import SessionHandle
 
