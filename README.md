@@ -30,7 +30,7 @@ Spin up a **Google Colab** GPU (L4, A100, T4, or G4) with one click, tunnel it s
 
 - **Omarchy** with the native shell (`omarchy plugin` support)
 - A **Google AI Pro / Ultra (Gemini)** or **Google Colab** account with available Compute Units (Colab Pro / Pro+ / Pay-As-You-Go)
-- `uv` or `python3` (used automatically on first sign-in to install the hash-pinned `google-colab-cli==0.8.0` lockfile into an isolated venv if `colab` is not already installed)
+- `uv` or `python3` (used automatically on first sign-in to install the hash-pinned `google-colab-cli==0.8.0` lockfile into an isolated venv under `~/.local/share/omarchy/cloud-models/colab-venv`; set `OMARCHY_COLAB_BIN` to opt in to a separately managed `colab` binary)
 
 ---
 

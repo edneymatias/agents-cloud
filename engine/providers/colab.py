@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -183,7 +184,9 @@ class ColabDriver(CloudDriver):
         retry_delays: tuple[int, ...] = DEFAULT_RETRY_DELAYS,
         log_dir: Path | None = None,
     ) -> None:
-        self.cli_bin = cli_bin or os.environ.get("OMARCHY_COLAB_BIN", "colab")
+        env_bin = os.environ.get("OMARCHY_COLAB_BIN", "").strip()
+        self._explicit_cli = bool(cli_bin or env_bin)
+        self.cli_bin = cli_bin or env_bin or "colab"
         self.retry_delays = retry_delays
         self.log_dir = log_dir or (
             Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
@@ -199,21 +202,46 @@ class ColabDriver(CloudDriver):
     def _lockfile_path(self) -> Path:
         return Path(__file__).resolve().with_name("colab-cli.requirements.txt")
 
+    def _lockfile_sha256(self) -> str:
+        lockfile = self._lockfile_path()
+        if not lockfile.is_file():
+            return ""
+        return hashlib.sha256(lockfile.read_bytes()).hexdigest()
+
+    def _venv_stamp_path(self) -> Path:
+        return self._venv_dir() / ".lockfile.sha256"
+
+    def _has_verified_venv(self) -> bool:
+        venv_bin = self._venv_dir() / "bin" / "colab"
+        stamp = self._venv_stamp_path()
+        expected = self._lockfile_sha256()
+        if not expected or not venv_bin.is_file() or not stamp.is_file():
+            return False
+        try:
+            return stamp.read_text(encoding="utf-8").strip() == expected
+        except OSError:
+            return False
+
     def _resolve_cli(self) -> str | None:
-        if self.cli_bin == "colab":
-            venv_bin = self._venv_dir() / "bin" / "colab"
-            if venv_bin.is_file():
-                return str(venv_bin)
-        resolved = shutil.which(self.cli_bin)
-        if resolved:
-            return resolved
-        if Path(self.cli_bin).is_file():
-            return self.cli_bin
-        if self.cli_bin == "colab":
-            local_bin = Path.home() / ".local" / "bin" / "colab"
-            if local_bin.is_file():
-                return str(local_bin)
+        # Separately managed CLI requires explicit opt-in via OMARCHY_COLAB_BIN (or cli_bin).
+        if self._explicit_cli:
+            resolved = shutil.which(self.cli_bin)
+            if resolved:
+                return resolved
+            if Path(self.cli_bin).is_file():
+                return self.cli_bin
+            return None
+        if self._has_verified_venv():
+            return str(self._venv_dir() / "bin" / "colab")
         return None
+
+    def _require_cli(self) -> str:
+        binary = self._resolve_cli()
+        if not binary:
+            raise DriverError(
+                "Verified google-colab-cli environment is not installed. Sign in to Google Colab to install it."
+            )
+        return binary
 
     def _run(
         self,
@@ -222,7 +250,7 @@ class ColabDriver(CloudDriver):
         check: bool = False,
         extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        binary = self._resolve_cli() or self.cli_bin
+        binary = self._require_cli()
         cmd = [binary, *args]
         env = None
         if extra_env:
@@ -253,28 +281,36 @@ class ColabDriver(CloudDriver):
         return True, ""
 
     def ensure_installed(self) -> str:
-        """Install the reviewed, hash-pinned google-colab-cli release into an isolated venv."""
-        existing = self._resolve_cli()
-        if existing:
-            return existing
+        """Ensure the reviewed, hash-pinned google-colab-cli venv is installed and verified."""
+        if self._explicit_cli:
+            resolved = self._resolve_cli()
+            if not resolved:
+                raise DriverError(f"Explicitly configured Colab CLI not found: {self.cli_bin}")
+            return resolved
+
+        if self._has_verified_venv():
+            return str(self._venv_dir() / "bin" / "colab")
 
         lockfile = self._lockfile_path()
-        if not lockfile.is_file():
+        expected_sha = self._lockfile_sha256()
+        if not lockfile.is_file() or not expected_sha:
             raise DriverError(f"Pinned requirements lockfile missing: {lockfile}")
 
         venv_dir = self._venv_dir()
         venv_python = venv_dir / "bin" / "python"
         venv_dir.parent.mkdir(parents=True, exist_ok=True)
+        # Rebuild cleanly when migrating or when lockfile hash changed.
+        if venv_dir.exists():
+            shutil.rmtree(venv_dir, ignore_errors=True)
 
         uv_bin = shutil.which("uv")
         if uv_bin:
             print("Installing hash-pinned google-colab-cli via uv...")
-            if not venv_python.is_file():
-                vproc = subprocess.run([uv_bin, "venv", "--python", "3.13", str(venv_dir)])
-                if vproc.returncode != 0:
-                    vproc = subprocess.run([uv_bin, "venv", str(venv_dir)])
-                if vproc.returncode != 0:
-                    raise DriverError("Failed to create isolated venv for google-colab-cli via uv.")
+            vproc = subprocess.run([uv_bin, "venv", "--python", "3.13", str(venv_dir)])
+            if vproc.returncode != 0:
+                vproc = subprocess.run([uv_bin, "venv", str(venv_dir)])
+            if vproc.returncode != 0:
+                raise DriverError("Failed to create isolated venv for google-colab-cli via uv.")
             proc = subprocess.run(
                 [
                     uv_bin,
@@ -295,10 +331,9 @@ class ColabDriver(CloudDriver):
             if not py_bin:
                 raise DriverError("Neither `uv` nor `python3` is available to install google-colab-cli.")
             print("Installing hash-pinned google-colab-cli via pip...")
-            if not venv_python.is_file():
-                vproc = subprocess.run([py_bin, "-m", "venv", str(venv_dir)])
-                if vproc.returncode != 0:
-                    raise DriverError("Failed to create isolated venv for google-colab-cli.")
+            vproc = subprocess.run([py_bin, "-m", "venv", str(venv_dir)])
+            if vproc.returncode != 0:
+                raise DriverError("Failed to create isolated venv for google-colab-cli.")
             proc = subprocess.run(
                 [
                     str(venv_python),
@@ -314,10 +349,11 @@ class ColabDriver(CloudDriver):
             if proc.returncode != 0:
                 raise DriverError("Failed to install hash-pinned google-colab-cli via pip.")
 
-        resolved = self._resolve_cli()
-        if not resolved:
+        venv_bin = venv_dir / "bin" / "colab"
+        if not venv_bin.is_file():
             raise DriverError("google-colab-cli installed, but `colab` binary was not found in the isolated venv.")
-        return resolved
+        self._venv_stamp_path().write_text(expected_sha + "\n", encoding="utf-8")
+        return str(venv_bin)
 
     def is_authenticated(self) -> bool:
         ok, _ = self.is_available()
@@ -470,7 +506,7 @@ class ColabDriver(CloudDriver):
         return cache_dir / f"{safe_rt}-{safe_gpu}.tar.gz"
 
     def _ssh_base_cmd(self, session_id: str, key_path: Path) -> list[str]:
-        binary = self._resolve_cli() or self.cli_bin
+        binary = self._require_cli()
         proxy_cmd = shlex.join([binary, "ssh", "--proxy-mode", "-s", session_id, "-i", str(key_path)])
         return [
             "ssh",
@@ -691,7 +727,7 @@ nohup /tmp/omarchy-remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SECONDS}" >/dev
         self.log_dir.mkdir(parents=True, exist_ok=True)
         log_file = Path(session.log_path or (self.log_dir / f"{session.recipe_id}.log"))
         key_path = self.ensure_ssh_key()
-        binary = self._resolve_cli() or self.cli_bin
+        binary = self._require_cli()
         proxy_cmd = shlex.join([binary, "ssh", "--proxy-mode", "-s", session.session_id, "-i", str(key_path)])
         ssh_args = [
             "ssh",
