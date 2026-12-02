@@ -62,6 +62,7 @@ sleep 1
 
 export TENSORFOLD_API_KEY="${TENSORFOLD_API_KEY:-${OMARCHY_CLOUD_API_KEY}}"
 export TENSORFOLD_NO_UPDATE_CHECK=1
+export TENSORFOLD_MEMORY_RESERVE_GIB=2
 
 DRAFTER_ARGS=()
 if [ -d "$MODELS_DIR/drafter" ] && [ -n "$(ls -A "$MODELS_DIR/drafter" 2>/dev/null)" ]; then

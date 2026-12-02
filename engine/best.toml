@@ -18,7 +18,7 @@ music = ["ace-step-1.5-turbo-colab"]
 [[class]]
 provider = "colab"
 gpu = "L4"
-recipes = ["inkling-2-mini-colab", "qwen3.8-27b-colab"]
+recipes = ["qwen3-coder-30b-colab-l4"]
 images = ["qwen-image-20b-colab", "flux2-klein-4b-colab"]
 music = ["ace-step-1.5-turbo-colab"]
 
