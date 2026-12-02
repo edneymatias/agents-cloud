@@ -197,7 +197,8 @@ class ColabDriver(CloudDriver):
 
     def _venv_dir(self) -> Path:
         data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
-        return data_home / "omarchy" / "cloud-models" / "colab-venv"
+        sha = self._lockfile_sha256()[:16] or "unverified"
+        return data_home / "omarchy" / "cloud-models" / f"colab-venv-{sha}"
 
     def _lockfile_path(self) -> Path:
         return Path(__file__).resolve().with_name("colab-cli.requirements.txt")
@@ -299,61 +300,80 @@ class ColabDriver(CloudDriver):
         venv_dir = self._venv_dir()
         venv_python = venv_dir / "bin" / "python"
         venv_dir.parent.mkdir(parents=True, exist_ok=True)
-        # Rebuild cleanly when migrating or when lockfile hash changed.
-        if venv_dir.exists():
-            shutil.rmtree(venv_dir, ignore_errors=True)
+        # Fail closed: never build over an existing or partially cleaned environment.
+        if venv_dir.exists() or venv_dir.is_symlink():
+            try:
+                if venv_dir.is_symlink() or venv_dir.is_file():
+                    venv_dir.unlink()
+                else:
+                    shutil.rmtree(venv_dir)
+            except OSError as exc:
+                raise DriverError(
+                    f"Cannot remove unverified Colab CLI environment at {venv_dir}: {exc}"
+                ) from exc
+            if venv_dir.exists() or venv_dir.is_symlink():
+                raise DriverError(
+                    f"Unverified Colab CLI environment still exists after cleanup: {venv_dir}"
+                )
 
-        uv_bin = shutil.which("uv")
-        if uv_bin:
-            print("Installing hash-pinned google-colab-cli via uv...")
-            vproc = subprocess.run([uv_bin, "venv", "--python", "3.13", str(venv_dir)])
-            if vproc.returncode != 0:
-                vproc = subprocess.run([uv_bin, "venv", str(venv_dir)])
-            if vproc.returncode != 0:
-                raise DriverError("Failed to create isolated venv for google-colab-cli via uv.")
-            proc = subprocess.run(
-                [
-                    uv_bin,
-                    "pip",
-                    "install",
-                    "--python",
-                    str(venv_python),
-                    "--require-hashes",
-                    "--no-deps",
-                    "-r",
-                    str(lockfile),
-                ]
-            )
-            if proc.returncode != 0:
-                raise DriverError("Failed to install hash-pinned google-colab-cli via uv.")
-        else:
-            py_bin = shutil.which("python3")
-            if not py_bin:
-                raise DriverError("Neither `uv` nor `python3` is available to install google-colab-cli.")
-            print("Installing hash-pinned google-colab-cli via pip...")
-            vproc = subprocess.run([py_bin, "-m", "venv", str(venv_dir)])
-            if vproc.returncode != 0:
-                raise DriverError("Failed to create isolated venv for google-colab-cli.")
-            proc = subprocess.run(
-                [
-                    str(venv_python),
-                    "-m",
-                    "pip",
-                    "install",
-                    "--require-hashes",
-                    "--no-deps",
-                    "-r",
-                    str(lockfile),
-                ]
-            )
-            if proc.returncode != 0:
-                raise DriverError("Failed to install hash-pinned google-colab-cli via pip.")
+        try:
+            uv_bin = shutil.which("uv")
+            if uv_bin:
+                print("Installing hash-pinned google-colab-cli via uv...")
+                vproc = subprocess.run([uv_bin, "venv", "--python", "3.13", str(venv_dir)])
+                if vproc.returncode != 0:
+                    if venv_dir.exists():
+                        shutil.rmtree(venv_dir)
+                    vproc = subprocess.run([uv_bin, "venv", str(venv_dir)])
+                if vproc.returncode != 0:
+                    raise DriverError("Failed to create isolated venv for google-colab-cli via uv.")
+                proc = subprocess.run(
+                    [
+                        uv_bin,
+                        "pip",
+                        "install",
+                        "--python",
+                        str(venv_python),
+                        "--require-hashes",
+                        "--no-deps",
+                        "-r",
+                        str(lockfile),
+                    ]
+                )
+                if proc.returncode != 0:
+                    raise DriverError("Failed to install hash-pinned google-colab-cli via uv.")
+            else:
+                py_bin = shutil.which("python3")
+                if not py_bin:
+                    raise DriverError("Neither `uv` nor `python3` is available to install google-colab-cli.")
+                print("Installing hash-pinned google-colab-cli via pip...")
+                vproc = subprocess.run([py_bin, "-m", "venv", str(venv_dir)])
+                if vproc.returncode != 0:
+                    raise DriverError("Failed to create isolated venv for google-colab-cli.")
+                proc = subprocess.run(
+                    [
+                        str(venv_python),
+                        "-m",
+                        "pip",
+                        "install",
+                        "--require-hashes",
+                        "--no-deps",
+                        "-r",
+                        str(lockfile),
+                    ]
+                )
+                if proc.returncode != 0:
+                    raise DriverError("Failed to install hash-pinned google-colab-cli via pip.")
 
-        venv_bin = venv_dir / "bin" / "colab"
-        if not venv_bin.is_file():
-            raise DriverError("google-colab-cli installed, but `colab` binary was not found in the isolated venv.")
-        self._venv_stamp_path().write_text(expected_sha + "\n", encoding="utf-8")
-        return str(venv_bin)
+            venv_bin = venv_dir / "bin" / "colab"
+            if not venv_bin.is_file():
+                raise DriverError("google-colab-cli installed, but `colab` binary was not found in the isolated venv.")
+            self._venv_stamp_path().write_text(expected_sha + "\n", encoding="utf-8")
+            return str(venv_bin)
+        except Exception:
+            if venv_dir.exists():
+                shutil.rmtree(venv_dir, ignore_errors=True)
+            raise
 
     def is_authenticated(self) -> bool:
         ok, _ = self.is_available()
