@@ -12,13 +12,12 @@ permissions:
   contents: write
 
 jobs:
-  build-x86-cuda:
+  build-sd-server:
     runs-on: ubuntu-24.04
     container:
       image: nvidia/cuda:12.8.1-devel-ubuntu24.04
     env:
       SDCPP_COMMIT: "f93d45bb33bccf15ccfd8df63202b63431c7dc83"
-      ACESTEP_COMMIT: "973517be024ff8b6bbd50e0adc9e308ab2ed71b3"
       CUDA_ARCHS: "80;89;120"
     steps:
       - name: Install build tools
@@ -29,7 +28,7 @@ jobs:
 
       - name: Build static sd-server (x86_64 CUDA sm_80/89/120)
         run: |
-          mkdir -p /work/sdcpp /work/dist
+          mkdir -p /work/sdcpp "$GITHUB_WORKSPACE/dist"
           git -C /work/sdcpp init -q
           git -C /work/sdcpp remote add origin https://github.com/leejet/stable-diffusion.cpp.git
           git -C /work/sdcpp fetch --depth 1 origin "$SDCPP_COMMIT"
@@ -44,11 +43,33 @@ jobs:
           cmake --build /work/sdcpp-build --target sd-server -j "$(nproc)"
           strip /work/sdcpp-build/bin/sd-server || true
           ldd /work/sdcpp-build/bin/sd-server || true
-          tar -czf /work/dist/sd-server-linux-x86_64-cuda.tar.gz -C /work/sdcpp-build/bin sd-server
+          tar -czf "$GITHUB_WORKSPACE/dist/sd-server-linux-x86_64-cuda.tar.gz" -C /work/sdcpp-build/bin sd-server
+          ls -lh "$GITHUB_WORKSPACE/dist/"
+
+      - name: Upload sd-server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sd-server-linux-x86_64-cuda
+          path: dist/sd-server-linux-x86_64-cuda.tar.gz
+          if-no-files-found: error
+
+  build-ace-server:
+    runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:12.8.1-devel-ubuntu24.04
+    env:
+      ACESTEP_COMMIT: "973517be024ff8b6bbd50e0adc9e308ab2ed71b3"
+      CUDA_ARCHS: "80;89;120"
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git cmake ninja-build build-essential tar gzip
 
       - name: Build static ace-server (x86_64 CUDA sm_80/89/120)
         run: |
-          mkdir -p /work/acestep
+          mkdir -p /work/acestep "$GITHUB_WORKSPACE/dist"
           git -C /work/acestep init -q
           git -C /work/acestep remote add origin https://github.com/ServeurpersoCom/acestep.cpp.git
           git -C /work/acestep fetch --depth 1 origin "$ACESTEP_COMMIT"
@@ -63,31 +84,37 @@ jobs:
           ACE_BIN="$(find /work/acestep-build -maxdepth 2 -type f -name ace-server -executable | head -n1)"
           strip "$ACE_BIN" || true
           ldd "$ACE_BIN" || true
-          tar -czf /work/dist/ace-server-linux-x86_64-cuda.tar.gz -C "$(dirname "$ACE_BIN")" ace-server
+          tar -czf "$GITHUB_WORKSPACE/dist/ace-server-linux-x86_64-cuda.tar.gz" -C "$(dirname "$ACE_BIN")" ace-server
+          ls -lh "$GITHUB_WORKSPACE/dist/"
 
-      - name: Generate SHA256SUMS and stage artifacts
-        run: |
-          mkdir -p "${{ github.workspace }}/dist"
-          cp /work/dist/*.tar.gz "${{ github.workspace }}/dist/"
-          cd "${{ github.workspace }}/dist"
-          sha256sum sd-server-linux-x86_64-cuda.tar.gz ace-server-linux-x86_64-cuda.tar.gz > SHA256SUMS
-          cat SHA256SUMS
-
-      - name: Upload build artifacts
+      - name: Upload ace-server artifact
         uses: actions/upload-artifact@v4
         with:
-          name: runtimes-linux-x86_64-cuda
-          path: dist/*
+          name: ace-server-linux-x86_64-cuda
+          path: dist/ace-server-linux-x86_64-cuda.tar.gz
+          if-no-files-found: error
 
   publish-release:
-    needs: build-x86-cuda
+    needs: [build-sd-server, build-ace-server]
     runs-on: ubuntu-24.04
     steps:
-      - name: Download build artifacts
+      - name: Download sd-server artifact
         uses: actions/download-artifact@v4
         with:
-          name: runtimes-linux-x86_64-cuda
+          name: sd-server-linux-x86_64-cuda
           path: dist
+
+      - name: Download ace-server artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ace-server-linux-x86_64-cuda
+          path: dist
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum sd-server-linux-x86_64-cuda.tar.gz ace-server-linux-x86_64-cuda.tar.gz > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Publish GitHub Release
         env:
