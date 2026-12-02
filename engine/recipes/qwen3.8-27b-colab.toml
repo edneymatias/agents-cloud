@@ -1,0 +1,40 @@
+name = "Qwen3.8 27B"
+runtime = "tensorfold-x86-cuda"
+vendor = "qwen"
+architecture = "dense"
+reasoning = true
+input = ["text"]
+
+[[target]]
+provider = "colab"
+gpu = "L4"
+cost_rate = 4.82
+cost_unit = "CU/h"
+cold_start_s = 60
+
+[[target]]
+provider = "colab"
+gpu = "A100"
+cost_rate = 11.77
+cost_unit = "CU/h"
+cold_start_s = 55
+
+[[target]]
+provider = "colab"
+gpu = "G4"
+cost_rate = 25.0
+cost_unit = "CU/h"
+cold_start_s = 50
+
+[[artifacts]]
+repo = "TensorFold/Qwen3.8-27B-MLX-4bit"
+license = "apache-2.0"
+dest = "model"
+
+[[variant]]
+default = true
+ctx = 65536
+peak_gpu_gib = 18.5
+
+[server]
+args = ["--context", "65536"]

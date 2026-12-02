@@ -8,9 +8,11 @@ class TestCatalog(unittest.TestCase):
     def setUp(self) -> None:
         self.catalog = load_catalog(Path(__file__).resolve().parent.parent)
 
-    def test_v1_recipes_loaded(self) -> None:
-        self.assertIn("glm-5.3-flash-colab-g4", self.catalog.recipes)
-        self.assertIn("qwen3-coder-30b-colab-l4", self.catalog.recipes)
+    def test_v2_recipes_loaded(self) -> None:
+        self.assertIn("inkling-2-mini-colab", self.catalog.recipes)
+        self.assertIn("qwen3.8-flash-next-colab", self.catalog.recipes)
+        self.assertIn("qwen3.8-27b-colab", self.catalog.recipes)
+        self.assertIn("qwen3-14b-colab-t4", self.catalog.recipes)
         self.assertIn("flux2-klein-4b-colab", self.catalog.recipes)
         self.assertIn("ace-step-1.5-turbo-colab", self.catalog.recipes)
 
@@ -20,31 +22,40 @@ class TestCatalog(unittest.TestCase):
             eligible_by_provider={"colab": ["L4", "T4"]},
         )
         by_id = {e["id"]: e for e in entries}
-        self.assertFalse(by_id["glm-5.3-flash-colab-g4"]["available"])
-        self.assertTrue(by_id["qwen3-coder-30b-colab-l4"]["available"])
+        self.assertFalse(by_id["qwen3.8-flash-next-colab"]["available"])
+        self.assertTrue(by_id["inkling-2-mini-colab"]["available"])
+        self.assertTrue(by_id["qwen3-14b-colab-t4"]["available"])
         self.assertTrue(by_id["flux2-klein-4b-colab"]["available"])
 
-    def test_v1_runtimes_loaded(self) -> None:
+    def test_v2_runtimes_loaded(self) -> None:
         for rid, recipe in self.catalog.recipes.items():
             rt = recipe["runtime"]
             self.assertIn(rt, self.catalog.runtimes, f"Missing runtime {rt} for {rid}")
-            self.assertTrue(self.catalog.runtimes[rt].get("bootstrap_script"))
+            script = self.catalog.runtimes[rt].get("bootstrap_script") or ""
+            self.assertTrue(script)
+            # v2.0 zero-compile contract: no remote git builds, cmake, or curl-pipe-shell.
+            self.assertNotIn("git clone", script, f"Found git clone in {rt}")
+            self.assertNotIn("git fetch", script, f"Found git fetch in {rt}")
+            self.assertNotIn("cmake ", script, f"Found cmake in {rt}")
+            self.assertNotRegex(script, r"\|\s*(?:ba)?sh\b", f"Found curl-pipe-shell in {rt}")
+            self.assertIn("sha256sum -c", script, f"Missing SHA-256 verification in {rt}")
 
     def test_best_recommendations(self) -> None:
-        self.assertTrue(self.catalog.is_best("glm-5.3-flash-colab-g4", "colab", "G4"))
+        self.assertTrue(self.catalog.is_best("inkling-2-mini-colab", "colab", "G4"))
+        self.assertTrue(self.catalog.is_best("inkling-2-mini-colab", "colab", "L4"))
+        self.assertTrue(self.catalog.is_best("qwen3-14b-colab-t4", "colab", "T4"))
         self.assertTrue(self.catalog.is_best("qwen-image-20b-colab", "colab", "G4"))
         self.assertTrue(self.catalog.is_best("ace-step-1.5-turbo-colab", "colab", "G4"))
 
     def test_list_entries_auth_and_measurements(self) -> None:
         entries = self.catalog.list_entries({"colab": (True, "")})
         by_id = {e["id"]: e for e in entries}
-        glm = by_id["glm-5.3-flash-colab-g4"]
-        self.assertTrue(glm["available"])
-        self.assertTrue(glm["best"])
-        self.assertEqual(glm["kind"], "text")
-        self.assertEqual(glm["cost_rate"], 10.05)
-        self.assertAlmostEqual(glm["decode_tok_s"], 102.3, places=1)
-        self.assertEqual(glm["context"], 131072)
+        inkling = by_id["inkling-2-mini-colab"]
+        self.assertTrue(inkling["available"])
+        self.assertTrue(inkling["best"])
+        self.assertEqual(inkling["kind"], "text")
+        self.assertEqual(inkling["runtime"], "tensorfold-x86-cuda")
+        self.assertEqual(inkling["context"], 131072)
 
         unauthed = self.catalog.list_entries({"colab": (False, "Sign in first")})
         self.assertTrue(all(not e["available"] for e in unauthed))

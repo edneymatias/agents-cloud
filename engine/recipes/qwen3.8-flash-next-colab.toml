@@ -1,0 +1,33 @@
+name = "Qwen3.8 Flash Next"
+runtime = "tensorfold-x86-cuda"
+vendor = "qwen"
+architecture = "moe"
+reasoning = true
+input = ["text"]
+
+[[target]]
+provider = "colab"
+gpu = "G4"
+cost_rate = 25.0
+cost_unit = "CU/h"
+cold_start_s = 65
+
+[[target]]
+provider = "colab"
+gpu = "A100"
+cost_rate = 11.77
+cost_unit = "CU/h"
+cold_start_s = 75
+
+[[artifacts]]
+repo = "TensorFold/Qwen3.8-Flash-Next-MLX-4bit-MTP"
+license = "apache-2.0"
+dest = "model"
+
+[[variant]]
+default = true
+ctx = 131072
+peak_gpu_gib = 78.0
+
+[server]
+args = ["--context", "131072"]

@@ -120,11 +120,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$REPO" dist/* --clobber
           else
-            gh release create "$TAG" dist/* \
+            gh release create "$TAG" --repo "$REPO" dist/* \
               --title "Prebuilt CUDA Runtimes ($TAG)" \
               --notes "Static x86_64 CUDA (sm_80/89/120) builds of sd-server (stable-diffusion.cpp f93d45b) and ace-server (acestep.cpp 973517b) with SHA256SUMS."
           fi
