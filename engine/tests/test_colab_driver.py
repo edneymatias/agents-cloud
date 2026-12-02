@@ -61,27 +61,44 @@ class TestColabDriver(unittest.TestCase):
                 self.assertTrue(handle.session_id.startswith("omarchy-glm-5.3-flash-colab-g4-"))
                 self.assertEqual(run_mock.call_count, 2)
 
-    def test_ensure_installed_uses_hash_pinned_lockfile(self) -> None:
+    def test_ensure_installed_migrates_to_hash_pinned_venv_ignoring_path_colab(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             venv_dir = Path(tmp) / "colab-venv"
             lockfile = Path(tmp) / "colab-cli.requirements.txt"
             lockfile.write_text("google-colab-cli==0.8.0 --hash=sha256:deadbeef\n", encoding="utf-8")
-            driver = ColabDriver(cli_bin="colab-missing-test")
-            resolve_seq = [None, str(venv_dir / "bin" / "colab")]
+
+            with mock.patch.dict("os.environ", {"OMARCHY_COLAB_BIN": ""}, clear=False):
+                driver = ColabDriver()
+
+            def fake_run(cmd):
+                if cmd[1] == "pip":
+                    (venv_dir / "bin").mkdir(parents=True, exist_ok=True)
+                    (venv_dir / "bin" / "colab").write_text("#!/bin/sh\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            # Even when an unpinned `colab` exists on PATH, default resolution must NOT use it.
             with (
-                mock.patch.object(driver, "_resolve_cli", side_effect=resolve_seq),
                 mock.patch.object(driver, "_venv_dir", return_value=venv_dir),
                 mock.patch.object(driver, "_lockfile_path", return_value=lockfile),
-                mock.patch("shutil.which", side_effect=lambda name: "/usr/bin/uv" if name == "uv" else None),
-                mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["uv"], 0)) as run_mock,
+                mock.patch("shutil.which", side_effect=lambda name: "/usr/bin/uv" if name == "uv" else "/usr/local/bin/colab"),
+                mock.patch("subprocess.run", side_effect=fake_run) as run_mock,
             ):
+                self.assertIsNone(driver._resolve_cli())
                 binary = driver.ensure_installed()
                 self.assertEqual(binary, str(venv_dir / "bin" / "colab"))
+                self.assertEqual(driver._resolve_cli(), str(venv_dir / "bin" / "colab"))
+                self.assertTrue((venv_dir / ".lockfile.sha256").is_file())
                 self.assertEqual(run_mock.call_count, 2)
                 install_cmd = run_mock.call_args_list[1].args[0]
                 self.assertIn("--require-hashes", install_cmd)
                 self.assertIn("--no-deps", install_cmd)
                 self.assertIn(str(lockfile), install_cmd)
+
+    def test_explicit_cli_opt_in_via_env_is_honored(self) -> None:
+        with mock.patch.dict("os.environ", {"OMARCHY_COLAB_BIN": "/usr/bin/true"}, clear=False):
+            driver = ColabDriver()
+            self.assertEqual(driver._resolve_cli(), "/usr/bin/true")
+            self.assertEqual(driver.ensure_installed(), "/usr/bin/true")
 
     def test_bootstrap_backs_off_on_ssh_429(self) -> None:
         from engine.providers.base import SessionHandle
