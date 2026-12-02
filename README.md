@@ -8,7 +8,7 @@ Don't have a DGX Spark or a desktop GPU? **Already paying for Google AI Pro / Ul
 
 **Agents Cloud** puts those Compute Units to work. It's a drop-in fork of Omarchy's built-in `omarchy.agents` bar plugin that brings on-demand cloud GPUs into the exact same native panel as your subscriptions and local models.
 
-Spin up a **Google Colab** GPU (L4, A100, T4, or G4) with one click, tunnel it straight to `127.0.0.1`, and use it seamlessly with **Pi**, **Fantasi** (image generation), and **Flowtunes** (music generation) — with live Compute Unit metering, local binary caching, and automatic idle shutdown so you never burn credits by accident.
+Spin up a **Google Colab** GPU (L4, A100, T4, or G4) with one click, tunnel it straight to `127.0.0.1`, and use it seamlessly with **Pi**, **Fantasi** (image generation), and **Flowtunes** (music generation) — with zero-compile SHA-256-verified runtimes, live Compute Unit metering, and automatic idle shutdown so you never burn credits by accident.
 
 ---
 
@@ -19,7 +19,7 @@ Spin up a **Google Colab** GPU (L4, A100, T4, or G4) with one click, tunnel it s
 - **Omarchy Skills, Star (`★`) & Sparkles (`✨`)** — Active cloud coding models support starring as default (with automatic fallback when stopped or removed) and inline `✨` actions to build Omarchy themes, plugins, apps, and games with `pi`.
 - **Live Compute Unit (CU) metering** — Shows your Google Colab CU balance right in the panel alongside your other AI subscriptions.
 - **Triple-layer billing protection** — A suspend-aware local watchdog (`CLOCK_BOOTTIME`) shuts down idle GPUs after 15 min (configurable) with a 2-min warning, a remote dead-man's-switch self-unassigns the Colab VM if your laptop stays asleep or offline, and reboot reconciliation cleans up orphaned sessions.
-- **Fast restarts with static binary caching** — Compiled CUDA servers (`sd-server` for Fantasi, `ace-server` for Flowtunes) are cached locally as self-contained binaries in `~/.cache/omarchy/cloud-models/bins/`, bringing restarts down to ~45 seconds.
+- **Zero-compile, SHA-256-verified runtimes** — Coding runs on official **TensorFold `v1.3.8`** (`linux-x86_64`, Apache-2.0) for L4/A100/G4 and official **Ollama `v0.40.19`** for T4 fallback; Fantasi (`sd-server`) and Flowtunes (`ace-server`) use prebuilt static `x86_64` CUDA (`sm_80/89/120`) binaries from `runtimes-v1`. Every binary is verified with `sha256sum -c` before execution — zero `git clone`, zero `cmake`, and ~45s cold starts from the very first run.
 - **Sticky, clickable provider notifications** — Desktop notifications carry the provider's icon and stay visible until you click to open Pi, Fantasi, or Flowtunes.
 - **Fully localized in 50 languages** — UI labels, progress phases, and error messages translated across all 50 Omarchy shell locales.
 - **Driver-based architecture** — Ships with Google Colab today via a clean `CloudDriver` interface (including optional `check_availability()` probing) ready for RunPod, GCP, AWS, and DigitalOcean.
@@ -30,7 +30,7 @@ Spin up a **Google Colab** GPU (L4, A100, T4, or G4) with one click, tunnel it s
 
 - **Omarchy** with the native shell (`omarchy plugin` support)
 - A **Google AI Pro / Ultra (Gemini)** or **Google Colab** account with available Compute Units (Colab Pro / Pro+ / Pay-As-You-Go)
-- `uv` or `python3` (used automatically on first sign-in to install the hash-pinned `google-colab-cli==0.8.0` lockfile into an isolated venv under `~/.local/share/omarchy/cloud-models/colab-venv`; set `OMARCHY_COLAB_BIN` to opt in to a separately managed `colab` binary)
+- `uv` or `python3` (used automatically on first sign-in to install the hash-pinned `google-colab-cli==0.8.0` lockfile into a lockfile-scoped isolated venv under `~/.local/share/omarchy/cloud-models/colab-venv-<sha16>`; set `OMARCHY_COLAB_BIN` to opt in to a separately managed `colab` binary)
 
 ---
 
@@ -118,8 +118,8 @@ Optional CU progress bar: Google Colab's API reports remaining Compute Units wit
 
 ## How It Works
 
-1. **Provision & bootstrap** — `engine/cloud_ai.py` provisions a Colab VM via `google-colab-cli`, uploads any cached runtime binary from `~/.cache/omarchy/cloud-models/bins/`, downloads the model weights on the remote VM, and starts the inference server.
-2. **Tunnel & watchdog** — An auto-reconnecting SSH tunnel forwards the remote server to `127.0.0.1`, fronted by `engine/watchdog.py` to track activity and enforce idle auto-stop.
+1. **Provision & zero-compile bootstrap** — `engine/cloud_ai.py` provisions a Colab VM via the hash-verified `google-colab-cli`, downloads the pinned prebuilt runtime binary (TensorFold, Ollama, or static `sd-server`/`ace-server` from `runtimes-v1`), verifies `sha256sum -c`, downloads model weights from Hugging Face, and starts the inference server.
+2. **Tunnel & triple-layer watchdog** — An auto-reconnecting SSH tunnel forwards the remote server to `127.0.0.1`, fronted by `engine/watchdog.py` (`CLOCK_BOOTTIME` suspend-aware idle auto-stop) and backed by a remote dead-man's-switch (`/unassign`) if the laptop stays asleep or offline.
 3. **Zero-patch Omarchy integration** — The engine bridges the active cloud endpoint into `~/.local/state/omarchy/agent-local/status.json` (under lock) and generates a standard `pi` overlay, so **Pi**, **Fantasi**, and **Flowtunes** discover and use the cloud GPU without modifying any system files in `/usr/share/omarchy/`.
 
 ---
@@ -128,9 +128,9 @@ Optional CU progress bar: Google Colab's API reports remaining Compute Units wit
 
 Agents Cloud is built on a decoupled `CloudDriver` interface — **Google Colab** is just the first provider:
 
-- **More cloud GPU providers** — **RunPod** (next up, with real-time stock probing via `check_availability()` and USD balance metering), followed by **Vast.ai**, **DigitalOcean GPU Droplets**, **GCP**, and **AWS**
-- **More model recipes** — Fast, lightweight coding/image/music recipes (such as **Inkling Mini** and new open releases)
-- **Prebuilt CUDA runtime binaries** — Distributed via GitHub Releases for zero-compile first runs
+- **v2.1 — RunPod provider** — First pay-as-you-go cloud driver with real-time GPU stock probing (`check_availability()`), USD balance metering, and RTX 4090 / L40S / A100 / Blackwell support using the exact same prebuilt runtimes
+- **More cloud GPU providers** — **Vast.ai**, **DigitalOcean GPU Droplets**, **GCP**, and **AWS**
+- **More model recipes** — New open coding, image, and music releases as TensorFold / `sd-server` / `ace-server` add support
 - **Upstream contribution** — Bringing clean cloud GPU support to `omacom/omarchy`
 
 ---
