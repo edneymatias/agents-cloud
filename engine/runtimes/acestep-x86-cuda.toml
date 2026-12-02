@@ -37,7 +37,12 @@ if [ ! -x "$WORK_DIR/bin/ace-server" ]; then
   export PATH="$CUDA_DIR/bin:$PATH"
   mkdir -p "$WORK_DIR/src"
   if [ ! -d "$WORK_DIR/src/acestep.cpp" ]; then
-    git clone --depth 1 --recursive https://github.com/ServeurpersoCom/acestep.cpp.git "$WORK_DIR/src/acestep.cpp"
+    mkdir -p "$WORK_DIR/src/acestep.cpp"
+    git -C "$WORK_DIR/src/acestep.cpp" init -q
+    git -C "$WORK_DIR/src/acestep.cpp" remote add origin https://github.com/ServeurpersoCom/acestep.cpp.git
+    git -C "$WORK_DIR/src/acestep.cpp" fetch --depth 1 origin 973517be024ff8b6bbd50e0adc9e308ab2ed71b3
+    git -C "$WORK_DIR/src/acestep.cpp" checkout --detach FETCH_HEAD
+    git -C "$WORK_DIR/src/acestep.cpp" submodule update --init --recursive --depth 1
   fi
   cmake -G Ninja -S "$WORK_DIR/src/acestep.cpp" -B "$WORK_DIR/build" \
     -DBUILD_SHARED_LIBS=OFF \

@@ -32,7 +32,12 @@ if [ ! -x "$WORK_DIR/bin/sd-server" ]; then
   export PATH="$CUDA_DIR/bin:$PATH"
   mkdir -p "$WORK_DIR/src"
   if [ ! -d "$WORK_DIR/src/stable-diffusion.cpp" ]; then
-    git clone --depth 1 --recursive https://github.com/leejet/stable-diffusion.cpp.git "$WORK_DIR/src/stable-diffusion.cpp"
+    mkdir -p "$WORK_DIR/src/stable-diffusion.cpp"
+    git -C "$WORK_DIR/src/stable-diffusion.cpp" init -q
+    git -C "$WORK_DIR/src/stable-diffusion.cpp" remote add origin https://github.com/leejet/stable-diffusion.cpp.git
+    git -C "$WORK_DIR/src/stable-diffusion.cpp" fetch --depth 1 origin f93d45bb33bccf15ccfd8df63202b63431c7dc83
+    git -C "$WORK_DIR/src/stable-diffusion.cpp" checkout --detach FETCH_HEAD
+    git -C "$WORK_DIR/src/stable-diffusion.cpp" submodule update --init --recursive --depth 1
   fi
   cmake -G Ninja -S "$WORK_DIR/src/stable-diffusion.cpp" -B "$WORK_DIR/build" \
     -DSD_CUDA=ON \

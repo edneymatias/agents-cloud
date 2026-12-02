@@ -192,7 +192,18 @@ class ColabDriver(CloudDriver):
             / "logs"
         )
 
+    def _venv_dir(self) -> Path:
+        data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+        return data_home / "omarchy" / "cloud-models" / "colab-venv"
+
+    def _lockfile_path(self) -> Path:
+        return Path(__file__).resolve().with_name("colab-cli.requirements.txt")
+
     def _resolve_cli(self) -> str | None:
+        if self.cli_bin == "colab":
+            venv_bin = self._venv_dir() / "bin" / "colab"
+            if venv_bin.is_file():
+                return str(venv_bin)
         resolved = shutil.which(self.cli_bin)
         if resolved:
             return resolved
@@ -242,32 +253,70 @@ class ColabDriver(CloudDriver):
         return True, ""
 
     def ensure_installed(self) -> str:
-        """Install google-colab-cli automatically via uv (or pipx) if missing, Omarchy-style."""
+        """Install the reviewed, hash-pinned google-colab-cli release into an isolated venv."""
         existing = self._resolve_cli()
         if existing:
             return existing
 
-        uv_bin = shutil.which("uv")
-        if not uv_bin and shutil.which("omarchy-pkg-add"):
-            subprocess.run(["omarchy-pkg-add", "uv"], check=False)
-            uv_bin = shutil.which("uv")
+        lockfile = self._lockfile_path()
+        if not lockfile.is_file():
+            raise DriverError(f"Pinned requirements lockfile missing: {lockfile}")
 
+        venv_dir = self._venv_dir()
+        venv_python = venv_dir / "bin" / "python"
+        venv_dir.parent.mkdir(parents=True, exist_ok=True)
+
+        uv_bin = shutil.which("uv")
         if uv_bin:
-            print("Installing google-colab-cli via uv...")
-            proc = subprocess.run([uv_bin, "tool", "install", "google-colab-cli"])
+            print("Installing hash-pinned google-colab-cli via uv...")
+            if not venv_python.is_file():
+                vproc = subprocess.run([uv_bin, "venv", "--python", "3.13", str(venv_dir)])
+                if vproc.returncode != 0:
+                    vproc = subprocess.run([uv_bin, "venv", str(venv_dir)])
+                if vproc.returncode != 0:
+                    raise DriverError("Failed to create isolated venv for google-colab-cli via uv.")
+            proc = subprocess.run(
+                [
+                    uv_bin,
+                    "pip",
+                    "install",
+                    "--python",
+                    str(venv_python),
+                    "--require-hashes",
+                    "--no-deps",
+                    "-r",
+                    str(lockfile),
+                ]
+            )
             if proc.returncode != 0:
-                raise DriverError("Failed to install google-colab-cli via uv.")
-        elif shutil.which("pipx"):
-            print("Installing google-colab-cli via pipx...")
-            proc = subprocess.run(["pipx", "install", "google-colab-cli"])
-            if proc.returncode != 0:
-                raise DriverError("Failed to install google-colab-cli via pipx.")
+                raise DriverError("Failed to install hash-pinned google-colab-cli via uv.")
         else:
-            raise DriverError("Neither `uv` nor `pipx` is installed; cannot install google-colab-cli.")
+            py_bin = shutil.which("python3")
+            if not py_bin:
+                raise DriverError("Neither `uv` nor `python3` is available to install google-colab-cli.")
+            print("Installing hash-pinned google-colab-cli via pip...")
+            if not venv_python.is_file():
+                vproc = subprocess.run([py_bin, "-m", "venv", str(venv_dir)])
+                if vproc.returncode != 0:
+                    raise DriverError("Failed to create isolated venv for google-colab-cli.")
+            proc = subprocess.run(
+                [
+                    str(venv_python),
+                    "-m",
+                    "pip",
+                    "install",
+                    "--require-hashes",
+                    "--no-deps",
+                    "-r",
+                    str(lockfile),
+                ]
+            )
+            if proc.returncode != 0:
+                raise DriverError("Failed to install hash-pinned google-colab-cli via pip.")
 
         resolved = self._resolve_cli()
         if not resolved:
-            raise DriverError("google-colab-cli installed, but `colab` binary was not found in PATH or ~/.local/bin.")
+            raise DriverError("google-colab-cli installed, but `colab` binary was not found in the isolated venv.")
         return resolved
 
     def is_authenticated(self) -> bool:
@@ -532,7 +581,7 @@ while true; do
   else
     ABSENT=$((ABSENT + 30))
     if [ "$ABSENT" -ge "$LIMIT" ]; then
-      curl -fsS -X POST "http://${TBE_ADDR}/unassign" >/dev/null 2>&1 || true
+      python3 -c 'import sys, urllib.request; urllib.request.urlopen(urllib.request.Request(f"http://{sys.argv[1]}/unassign", method="POST"), timeout=10)' "$TBE_ADDR" >/dev/null 2>&1 || true
       exit 0
     fi
   fi
