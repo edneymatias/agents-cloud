@@ -1,0 +1,101 @@
+# Official TensorFold native inference server (linux-x86_64, Apache-2.0) verified by SHA-256.
+# Zero C++ compilation on the remote GPU; supports CUDA sm_80/89/120 (A100, L4, G4, RTX 4090/L40S/Blackwell).
+api = "openai"
+port = 8888
+gpus = ["L4", "A100", "G4"]
+
+bootstrap_script = """
+export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
+WORK_DIR="/content/omarchy-cloud/tensorfold"
+BIN_DIR="$WORK_DIR/bin"
+MODELS_DIR="$WORK_DIR/models"
+mkdir -p "$BIN_DIR" "$MODELS_DIR"
+cd "$WORK_DIR"
+
+TF_VERSION="1.3.8"
+TF_ARCHIVE="tensorfold-${TF_VERSION}-linux-x86_64.tar.gz"
+TF_URL="https://github.com/ashhart/TensorFold/releases/download/v${TF_VERSION}/${TF_ARCHIVE}"
+TF_SHA256="b79df3b9bd9369fa5ef5627a5a245e4c15a799d69beb8bb10a5467df270f1939"
+
+if [ ! -x "$BIN_DIR/tensorfold-native" ]; then
+  echo "[1/3] Downloading verified TensorFold v${TF_VERSION} (linux-x86_64)..."
+  curl -fsSL -o "/tmp/${TF_ARCHIVE}" "$TF_URL"
+  printf '%s  %s\n' "$TF_SHA256" "/tmp/${TF_ARCHIVE}" | sha256sum -c -
+  mkdir -p "$WORK_DIR/extract"
+  tar -xzf "/tmp/${TF_ARCHIVE}" -C "$WORK_DIR/extract"
+  rm -f "/tmp/${TF_ARCHIVE}"
+  TF_FOUND="$(find "$WORK_DIR/extract" -type f -name tensorfold-native -executable | head -n1)"
+  if [ -z "$TF_FOUND" ]; then
+    echo "tensorfold-native binary not found in archive" >&2
+    exit 42
+  fi
+  cp "$TF_FOUND" "$BIN_DIR/tensorfold-native"
+  chmod +x "$BIN_DIR/tensorfold-native"
+fi
+
+if ! python3 -c "import huggingface_hub" 2>/dev/null; then
+  pip -q install -U huggingface_hub
+fi
+
+echo "[2/3] Downloading model artifacts from Hugging Face..."
+env HF_XET_HIGH_PERFORMANCE=1 HF_HUB_DISABLE_PROGRESS_BARS=1 python3 - <<'PY'
+import json, os
+from huggingface_hub import snapshot_download
+
+base = "/content/omarchy-cloud/tensorfold/models"
+artifacts = json.loads(os.environ["OMARCHY_CLOUD_ARTIFACTS_JSON"])
+for art in artifacts:
+    dest = os.path.join(base, art.get("dest") or "model")
+    os.makedirs(dest, exist_ok=True)
+    patterns = art.get("files") or None
+    snapshot_download(
+        repo_id=art["repo"],
+        revision=art.get("revision"),
+        allow_patterns=patterns,
+        local_dir=dest,
+    )
+PY
+
+echo "[3/3] Starting tensorfold-native on 127.0.0.1:${OMARCHY_CLOUD_PORT}..."
+pkill -f "tensorfold-native" 2>/dev/null || true
+sleep 1
+
+export TENSORFOLD_API_KEY="${TENSORFOLD_API_KEY:-${OMARCHY_CLOUD_API_KEY}}"
+export TENSORFOLD_NO_UPDATE_CHECK=1
+
+DRAFTER_ARGS=()
+if [ -d "$MODELS_DIR/drafter" ] && [ -n "$(ls -A "$MODELS_DIR/drafter" 2>/dev/null)" ]; then
+  DRAFTER_ARGS=(--drafter "$MODELS_DIR/drafter")
+fi
+
+# shellcheck disable=SC2206
+EXTRA=(${OMARCHY_CLOUD_SERVER_ARGS:-})
+nohup "$BIN_DIR/tensorfold-native" serve \
+  --host 127.0.0.1 \
+  --port "${OMARCHY_CLOUD_PORT}" \
+  --no-update-check \
+  --name "${OMARCHY_CLOUD_RECIPE}" \
+  "${DRAFTER_ARGS[@]}" \
+  "${EXTRA[@]}" \
+  "$MODELS_DIR/model" \
+  > "$WORK_DIR/server.log" 2>&1 < /dev/null &
+srv_pid=$!
+
+for _ in $(seq 1 120); do
+  if ! kill -0 "$srv_pid" 2>/dev/null; then
+    tail -n 40 "$WORK_DIR/server.log" >&2 || true
+    exit 42
+  fi
+  if curl -fsS "http://127.0.0.1:${OMARCHY_CLOUD_PORT}/health" >/dev/null 2>&1; then
+    echo "tensorfold-native ready on 127.0.0.1:${OMARCHY_CLOUD_PORT}"
+    exit 0
+  fi
+  sleep 2
+done
+echo "Timed out waiting for tensorfold-native on port ${OMARCHY_CLOUD_PORT}" >&2
+tail -n 40 "$WORK_DIR/server.log" >&2 || true
+exit 42
+"""
+
+[inputs]
+key = { env = "TENSORFOLD_API_KEY" }

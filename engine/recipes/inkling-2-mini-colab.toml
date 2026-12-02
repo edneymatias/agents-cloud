@@ -1,0 +1,49 @@
+name = "Inkling 2 Mini"
+runtime = "tensorfold-x86-cuda"
+vendor = "thinkingmachines"
+architecture = "moe"
+reasoning = false
+input = ["text"]
+
+[[target]]
+provider = "colab"
+gpu = "L4"
+cost_rate = 4.82
+cost_unit = "CU/h"
+cold_start_s = 60
+
+[[target]]
+provider = "colab"
+gpu = "A100"
+cost_rate = 11.77
+cost_unit = "CU/h"
+cold_start_s = 50
+
+[[target]]
+provider = "colab"
+gpu = "G4"
+cost_rate = 25.0
+cost_unit = "CU/h"
+cold_start_s = 45
+
+[[artifacts]]
+repo = "thinkingmachines/Inkling-2-Mini"
+revision = "7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6"
+license = "apache-2.0"
+files = ["*.safetensors", "*.json", "*.jinja", "tiktoken/*"]
+dest = "model"
+
+[[artifacts]]
+repo = "incoai/Inkling-2-Mini-DFlash2"
+revision = "4f9088ea66c21f2b99ed657d1941c306b03e84d2"
+license = "apache-2.0"
+files = ["*.safetensors", "config.json"]
+dest = "drafter"
+
+[[variant]]
+default = true
+ctx = 131072
+peak_gpu_gib = 21.0
+
+[server]
+args = ["--context", "131072"]

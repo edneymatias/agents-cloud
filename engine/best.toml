@@ -4,14 +4,21 @@
 [[class]]
 provider = "colab"
 gpu = "G4"
-recipes = ["glm-5.3-flash-colab-g4"]
+recipes = ["inkling-2-mini-colab", "qwen3.8-flash-next-colab"]
+images = ["qwen-image-20b-colab", "flux2-klein-4b-colab"]
+music = ["ace-step-1.5-turbo-colab"]
+
+[[class]]
+provider = "colab"
+gpu = "A100"
+recipes = ["inkling-2-mini-colab", "qwen3.8-flash-next-colab"]
 images = ["qwen-image-20b-colab", "flux2-klein-4b-colab"]
 music = ["ace-step-1.5-turbo-colab"]
 
 [[class]]
 provider = "colab"
 gpu = "L4"
-recipes = ["qwen3-coder-30b-colab-l4"]
+recipes = ["inkling-2-mini-colab", "qwen3.8-27b-colab"]
 images = ["qwen-image-20b-colab", "flux2-klein-4b-colab"]
 music = ["ace-step-1.5-turbo-colab"]
 
