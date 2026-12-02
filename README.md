@@ -137,4 +137,4 @@ Agents Cloud is built on a decoupled `CloudDriver` interface — **Google Colab*
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Built as a drop-in fork of Omarchy's built-in `omarchy.agents` plugin.
+MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Built as a drop-in fork of Omarchy's built-in `omarchy.agents` plugin.
