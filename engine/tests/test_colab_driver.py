@@ -169,7 +169,7 @@ class TestColabDriver(unittest.TestCase):
 
             self.assertEqual(call_idx, 3)
             self.assertEqual(sleeps, [20, 35])
-            self.assertIn("/tmp/omarchy-remote-watchdog.sh", seen_inputs[0])
+            self.assertIn("/content/omarchy-cloud/remote-watchdog.sh", seen_inputs[0])
             self.assertIn("/unassign", seen_inputs[0])
 
 

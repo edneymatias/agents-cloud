@@ -18,16 +18,17 @@ SD_SHA256="5c4a2603e3aa857acba4dbccfc7aa5ef573537a4d7e04837a5eb2e0c4e41935e"
 
 if [ ! -x "$BIN_DIR/sd-server" ]; then
   echo "[1/3] Downloading verified static sd-server (x86_64 CUDA sm_80/89/120)..."
-  curl -fsSL -o "/tmp/${SD_ARCHIVE}" "$SD_URL"
-  printf '%s  %s\n' "$SD_SHA256" "/tmp/${SD_ARCHIVE}" | sha256sum -c -
-  tar -xzf "/tmp/${SD_ARCHIVE}" -C "$BIN_DIR"
-  rm -f "/tmp/${SD_ARCHIVE}"
+  SD_TMP="${WORK_DIR}/${SD_ARCHIVE}"
+  curl -fsSL -o "$SD_TMP" "$SD_URL"
+  printf '%s  %s\n' "$SD_SHA256" "$SD_TMP" | sha256sum -c -
+  tar -xzf "$SD_TMP" -C "$BIN_DIR"
+  rm -f "$SD_TMP"
   chmod +x "$BIN_DIR/sd-server"
 fi
 
 echo "[2/3] Downloading diffusion model weights from Hugging Face (stdlib + curl, LFS SHA-256 verified)..."
-ARGS_LINE=$(python3 - <<'PY'
-import hashlib, json, os, shlex, subprocess, urllib.parse, urllib.request
+mapfile -d '' -t MODEL_ARGS < <(python3 - <<'PY'
+import hashlib, json, os, subprocess, sys, urllib.parse, urllib.request
 
 models_dir = "/content/omarchy-cloud/sdcpp/models"
 token = os.environ.get("HF_TOKEN", "").strip()
@@ -81,10 +82,16 @@ def _download_file(repo: str, rev: str, fname: str, meta: dict) -> str:
     tmp_path = out_path + ".part"
     url = f"https://huggingface.co/{repo}/resolve/{urllib.parse.quote(rev, safe='')}/{urllib.parse.quote(fname, safe='/')}"
     cmd = ["curl", "-fsSL", "--retry", "3", "--retry-delay", "2", "-C", "-", "-o", tmp_path]
+    curl_stdin = None
     if token:
-        cmd.extend(["-H", f"Authorization: Bearer {token}"])
+        if any(ord(c) < 32 for c in token):
+            raise ValueError("Invalid control character in HF_TOKEN")
+        cmd.extend(["-K", "-"])
+        curl_stdin = (f"header = {json.dumps(f'Authorization: Bearer {token}')}" + chr(10)).encode("utf-8")
     cmd.append(url)
-    subprocess.run(cmd, check=True)
+    res = subprocess.run(cmd, input=curl_stdin, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"Download failed for {fname} (curl exit {res.returncode})")
     if expected_sha:
         actual = _sha256_file(tmp_path)
         if actual != expected_sha:
@@ -107,7 +114,8 @@ for art in artifacts:
         for role, flag in role_flags.items():
             if art.get(role) == fname:
                 cli_args.extend([flag, local])
-print(shlex.join(cli_args))
+for arg in cli_args:
+    sys.stdout.write(arg + chr(0))
 PY
 )
 
@@ -115,7 +123,6 @@ echo "[3/3] Starting sd-server on 127.0.0.1:${OMARCHY_CLOUD_PORT}..."
 pkill -f "sd-server" 2>/dev/null || true
 sleep 1
 
-eval "MODEL_ARGS=($ARGS_LINE)"
 # shellcheck disable=SC2206
 EXTRA=(${OMARCHY_CLOUD_SERVER_ARGS:-})
 
@@ -132,7 +139,7 @@ for _ in $(seq 1 90); do
     tail -n 40 "$WORK_DIR/server.log" >&2 || true
     exit 42
   fi
-  if curl -fsS -H "Authorization: Bearer ${SD_API_KEY}" "http://127.0.0.1:${OMARCHY_CLOUD_PORT}/sdcpp/v1/models/status" 2>/dev/null | grep -q '"state": *"ready"' || \
+  if printf 'header = "Authorization: Bearer %s"\n' "${SD_API_KEY}" | curl -fsS -K - "http://127.0.0.1:${OMARCHY_CLOUD_PORT}/sdcpp/v1/models/status" 2>/dev/null | grep -q '"state": *"ready"' || \
      curl -fsS "http://127.0.0.1:${OMARCHY_CLOUD_PORT}/v1/models" >/dev/null 2>&1; then
     echo "sd-server ready on 127.0.0.1:${OMARCHY_CLOUD_PORT}"
     exit 0
