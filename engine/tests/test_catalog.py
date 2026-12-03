@@ -43,6 +43,10 @@ class TestCatalog(unittest.TestCase):
             self.assertNotRegex(script, r"\bpip3?\b.*\binstall\b", f"Found pip install in {rt}")
             self.assertNotRegex(script, r"\buv\s+pip\b", f"Found uv pip in {rt}")
             self.assertNotIn("huggingface_hub", script, f"Found huggingface_hub dependency in {rt}")
+            # Never pass bearer tokens in curl argv, never use eval, and avoid predictable /tmp paths.
+            self.assertNotRegex(script, r"""-H["',\s]+Authorization:\s*Bearer""", f"Found bearer token in curl argv in {rt}")
+            self.assertNotRegex(script, r"\beval\s+", f"Found eval in {rt}")
+            self.assertNotIn("/tmp/", script, f"Found predictable /tmp/ path in {rt}")
             self.assertIn("sha256sum -c", script, f"Missing SHA-256 verification in {rt}")
 
     def test_best_recommendations(self) -> None:

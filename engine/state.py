@@ -37,10 +37,12 @@ def cloud_config_dir() -> Path:
     return _config_root() / "cloud-models"
 
 
-def write_atomic(path: Path, text: str) -> None:
+def write_atomic(path: Path, text: str, mode: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
+        if mode is not None:
+            os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
@@ -71,8 +73,7 @@ def ensure_api_key() -> tuple[Path, str]:
 
     token = secrets.token_hex(24)
     local_key.parent.mkdir(parents=True, exist_ok=True)
-    write_atomic(local_key, token + "\n")
-    os.chmod(local_key, 0o600)
+    write_atomic(local_key, token + "\n", mode=0o600)
     return local_key, token
 
 

@@ -266,7 +266,7 @@ class ColabDriver(CloudDriver):
             )
         except FileNotFoundError as exc:
             raise DriverError(
-                "google-colab-cli (`colab`) is not installed. Run `uv tool install google-colab-cli`."
+                "google-colab-cli is not installed yet — click Sign in to install the verified environment."
             ) from exc
         except subprocess.TimeoutExpired as exc:
             raise DriverError(f"Command timed out: {' '.join(cmd)}") from exc
@@ -618,7 +618,9 @@ class ColabDriver(CloudDriver):
 # Remote dead-man's-switch: if the client SSH tunnel disappears for longer than
 # OMARCHY_CLOUD_IDLE_STOP_SECONDS (e.g. laptop suspended/crashed/offline),
 # unassign this Colab runtime via Colab's own TBE runtime server to stop CU billing.
-cat <<'OMARCHY_WD' > /tmp/omarchy-remote-watchdog.sh
+mkdir -p /content/omarchy-cloud
+chmod 700 /content/omarchy-cloud
+cat <<'OMARCHY_WD' > /content/omarchy-cloud/remote-watchdog.sh
 #!/usr/bin/env bash
 LIMIT="${1:-900}"
 TBE_ADDR="${TBE_RUNTIME_ADDR:-}"
@@ -643,9 +645,9 @@ while true; do
   fi
 done
 OMARCHY_WD
-chmod +x /tmp/omarchy-remote-watchdog.sh
-pkill -f '/tmp/omarchy-remote-watchdog.sh' 2>/dev/null || true
-nohup /tmp/omarchy-remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SECONDS}" >/dev/null 2>&1 < /dev/null &
+chmod 700 /content/omarchy-cloud/remote-watchdog.sh
+pkill -f '/content/omarchy-cloud/remote-watchdog.sh' 2>/dev/null || true
+nohup /content/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SECONDS}" >/dev/null 2>&1 < /dev/null &
 """
 
         exports = "\n".join(f"export {k}={shlex.quote(v)}" for k, v in env_vars.items())

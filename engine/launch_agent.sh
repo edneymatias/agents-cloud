@@ -21,7 +21,7 @@ if (( ${#ov[@]} != 3 )); then
 fi
 
 extra=()
-if ! python3 -B -c "import json,sys; d=json.load(open('$HOME/.local/state/omarchy/cloud-models/status.json')); sys.exit(0 if d.get('models',{}).get('$RID',{}).get('reasoning') else 1)" 2>/dev/null; then
+if ! python3 -B -c 'import json, os, sys; d = json.load(open(os.path.join(sys.argv[1], ".local/state/omarchy/cloud-models/status.json"))); sys.exit(0 if d.get("models", {}).get(sys.argv[2], {}).get("reasoning") else 1)' "$HOME" "$RID" 2>/dev/null; then
   extra+=(--thinking off)
 fi
 
