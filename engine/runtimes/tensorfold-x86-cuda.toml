@@ -33,27 +33,81 @@ if [ ! -x "$BIN_DIR/tensorfold-native" ]; then
   chmod +x "$BIN_DIR/tensorfold-native"
 fi
 
-if ! python3 -c "import huggingface_hub" 2>/dev/null; then
-  pip -q install -U huggingface_hub
-fi
-
-echo "[2/3] Downloading model artifacts from Hugging Face..."
-env HF_XET_HIGH_PERFORMANCE=1 HF_HUB_DISABLE_PROGRESS_BARS=1 python3 - <<'PY'
-import json, os
-from huggingface_hub import snapshot_download
+echo "[2/3] Downloading model artifacts from Hugging Face (stdlib + curl, LFS SHA-256 verified)..."
+python3 - <<'PY'
+import fnmatch, hashlib, json, os, subprocess, urllib.parse, urllib.request
 
 base = "/content/omarchy-cloud/tensorfold/models"
+token = os.environ.get("HF_TOKEN", "").strip()
 artifacts = json.loads(os.environ["OMARCHY_CLOUD_ARTIFACTS_JSON"])
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _safe_join(root_dir: str, rel_path: str) -> str:
+    root_abs = os.path.realpath(root_dir)
+    target = os.path.realpath(os.path.join(root_abs, rel_path))
+    if os.path.commonpath([root_abs, target]) != root_abs:
+        raise ValueError(f"Unsafe artifact path: {rel_path}")
+    return target
+
+
+def _hf_tree(repo: str, rev: str) -> list[dict]:
+    url = f"https://huggingface.co/api/models/{repo}/tree/{urllib.parse.quote(rev, safe='')}?recursive=true"
+    headers = {"Accept": "application/json", "User-Agent": "agents-cloud/0.2"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return [item for item in data if isinstance(item, dict) and item.get("type") == "file"]
+
+
+def _download_one(repo: str, rev: str, rel_path: str, dest_dir: str, expected_size: int | None, expected_sha: str | None) -> str:
+    out_path = _safe_join(dest_dir, rel_path)
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    if os.path.isfile(out_path):
+        size_ok = expected_size is None or os.path.getsize(out_path) == expected_size
+        if size_ok and (not expected_sha or _sha256_file(out_path) == expected_sha):
+            return out_path
+    tmp_path = out_path + ".part"
+    url = f"https://huggingface.co/{repo}/resolve/{urllib.parse.quote(rev, safe='')}/{urllib.parse.quote(rel_path, safe='/')}"
+    cmd = ["curl", "-fsSL", "--retry", "3", "--retry-delay", "2", "-C", "-", "-o", tmp_path]
+    if token:
+        cmd.extend(["-H", f"Authorization: Bearer {token}"])
+    cmd.append(url)
+    subprocess.run(cmd, check=True)
+    if expected_sha:
+        actual = _sha256_file(tmp_path)
+        if actual != expected_sha:
+            os.unlink(tmp_path)
+            raise RuntimeError(f"SHA-256 mismatch for {rel_path}: expected {expected_sha}, got {actual}")
+    os.replace(tmp_path, out_path)
+    return out_path
+
+
 for art in artifacts:
-    dest = os.path.join(base, art.get("dest") or "model")
+    repo = art["repo"]
+    rev = art.get("revision") or "main"
+    dest = _safe_join(base, art.get("dest") or "model")
     os.makedirs(dest, exist_ok=True)
     patterns = art.get("files") or None
-    snapshot_download(
-        repo_id=art["repo"],
-        revision=art.get("revision"),
-        allow_patterns=patterns,
-        local_dir=dest,
-    )
+    for entry in _hf_tree(repo, rev):
+        rel = str(entry.get("path") or "")
+        if not rel:
+            continue
+        if patterns and not any(fnmatch.fnmatch(rel, pat) for pat in patterns):
+            continue
+        lfs = entry.get("lfs") if isinstance(entry.get("lfs"), dict) else {}
+        sha = str(lfs.get("oid") or "").strip() or None
+        size = lfs.get("size") or entry.get("size")
+        _download_one(repo, rev, rel, dest, int(size) if isinstance(size, int) else None, sha)
 PY
 
 echo "[3/3] Starting tensorfold-native on 127.0.0.1:${OMARCHY_CLOUD_PORT}..."
