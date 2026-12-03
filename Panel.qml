@@ -24,6 +24,10 @@ Panel {
     id: cloudModels
   }
 
+  LocalModels {
+    id: localModelsItem
+  }
+
   // Items inside the panel's lazily built content, null until it first
   // opens. Code inside the content reaches its own ids directly.
   readonly property Item panelFlick: panel.loadedContent ? panel.loadedContent.panelFlick : null
@@ -477,7 +481,7 @@ Panel {
   // their lines start, stop, share, update and remove, and those a paired
   // machine runs. The local models service follows omarchy-models and runs
   // the setups started from the add screen.
-  readonly property var localModelsService: bar && bar.shell ? bar.shell.firstPartyServiceFor("omarchy.local-models") : null
+  readonly property var localModelsService: localModelsItem
   readonly property var localModels: localModelsService && localModelsService.localModel ? localModelsService.localModel.models || {} : {}
 
   // A line for each coding model set up on this machine, in whatever state,
