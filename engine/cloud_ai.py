@@ -185,13 +185,38 @@ def _notify(
 def _probe_providers() -> tuple[dict[str, tuple[bool, str]], dict[str, list[str]]]:
     auth_result: dict[str, tuple[bool, str]] = {}
     eligible_result: dict[str, list[str]] = {}
+    usage_out: dict[str, Any] = {}
     for pid in DRIVERS:
         driver = get_driver(pid)
         avail, reason = driver.is_available()
         if not avail:
             auth_result[pid] = (False, reason)
+            usage_out[pid] = {
+                "provider": pid,
+                "authenticated": False,
+                "remaining": None,
+                "total": None,
+                "burn_rate_per_hour": None,
+                "unit": getattr(driver, "cost_unit", "CU").split("/")[0],
+                "eligible_gpus": [],
+                "active_sessions": [],
+                "error": reason,
+                "fetched_ms": int(time.time() * 1000),
+            }
             continue
         snap = driver.usage()
+        usage_out[pid] = {
+            "provider": snap.provider,
+            "authenticated": snap.authenticated,
+            "remaining": snap.remaining,
+            "total": snap.total,
+            "burn_rate_per_hour": snap.burn_rate_per_hour,
+            "unit": snap.unit,
+            "eligible_gpus": snap.eligible_gpus,
+            "active_sessions": snap.active_sessions,
+            "error": snap.error,
+            "fetched_ms": int(time.time() * 1000),
+        }
         if snap.eligible_gpus:
             eligible_result[pid] = list(snap.eligible_gpus)
         if not snap.authenticated:
@@ -200,6 +225,7 @@ def _probe_providers() -> tuple[dict[str, tuple[bool, str]], dict[str, list[str]
             auth_result[pid] = (False, f"No {snap.unit} balance available on {driver.display_name}")
         else:
             auth_result[pid] = (True, "")
+    save_cloud_usage(usage_out)
     return auth_result, eligible_result
 
 
@@ -460,14 +486,62 @@ def _refresh_list(catalog: CloudCatalog, _status: dict[str, Any] | None = None) 
 def cmd_login(args: argparse.Namespace) -> int:
     driver = get_driver(args.provider)
     try:
-        driver.login()
+        if getattr(args, "key_stdin", False):
+            raw_key = sys.stdin.readline().strip()
+            if not raw_key:
+                raise DriverError("API key cannot be empty.")
+            driver.login(api_key=raw_key)  # type: ignore[call-arg]
+        else:
+            driver.login()
     except DriverError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     catalog = load_catalog()
     status = load_cloud_status()
     _refresh_list(catalog, status)
+    collector = ENGINE_DIR / f"collector_{driver.id}.py"
+    if collector.is_file():
+        try:
+            subprocess.run(
+                [sys.executable, str(collector), "--write", "--force"],
+                capture_output=True,
+                timeout=20,
+                check=False,
+            )
+        except Exception:
+            pass
     print(f"Signed in to {driver.display_name}")
+    return 0
+
+
+def cmd_gpus(args: argparse.Namespace) -> int:
+    driver = get_driver(args.provider)
+    list_fn = getattr(driver, "list_gpus", None)
+    if not callable(list_fn):
+        print(f"Error: Provider '{driver.id}' does not expose a live GPU catalog.", file=sys.stderr)
+        return 1
+    try:
+        gpus = list_fn()
+    except DriverError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(gpus, indent=2))
+        return 0
+    if not gpus:
+        print(f"No GPUs returned by {driver.display_name}.")
+        return 0
+    print(f"{'GPU':<34} {'VRAM':>6} {'Secure':>8} {'Comm':>8} {'Spot':>8} {'Stock':<10}")
+    print("-" * 80)
+    for g in gpus:
+        sec = f"${g['secure_price']:.2f}" if isinstance(g.get("secure_price"), (int, float)) else "-"
+        com = f"${g['community_price']:.2f}" if isinstance(g.get("community_price"), (int, float)) else "-"
+        spot_val = g.get("minimum_bid_price")
+        if not isinstance(spot_val, (int, float)):
+            spot_val = g.get("community_spot_price") or g.get("secure_spot_price")
+        spot = f"${spot_val:.2f}" if isinstance(spot_val, (int, float)) else "-"
+        stock = str(g.get("stock_status") or "-")
+        print(f"{g['display_name']:<34} {str(g['memory_gb']) + 'GB':>6} {sec:>8} {com:>8} {spot:>8} {stock:<10}")
     return 0
 
 
@@ -1407,7 +1481,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_login = sub.add_parser("login", help="Authenticate with a cloud GPU provider")
     p_login.add_argument("provider", nargs="?", default="colab")
+    p_login.add_argument("--key-stdin", action="store_true", help="Read API key from stdin (for API-key providers)")
     p_login.set_defaults(func=cmd_login)
+
+    p_gpus = sub.add_parser("gpus", help="List live GPU catalog and pricing for a cloud provider")
+    p_gpus.add_argument("provider", nargs="?", default="runpod")
+    p_gpus.add_argument("--json", action="store_true")
+    p_gpus.set_defaults(func=cmd_gpus)
 
     p_list = sub.add_parser("list", help="List cloud recipes and availability")
     p_list.add_argument("--json", action="store_true")

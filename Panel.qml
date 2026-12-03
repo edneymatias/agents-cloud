@@ -3015,7 +3015,7 @@ Panel {
 
         Rectangle {
           id: cloudSignInBtn
-          visible: !cloudProviderView.authed
+          visible: !cloudProviderView.authed && cloudProviderView.info.authMode !== "apikey"
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
           implicitWidth: cloudSignInLabel.implicitWidth + Style.space(16)
@@ -3050,7 +3050,7 @@ Panel {
       }
 
       Text {
-        visible: !cloudProviderView.authed
+        visible: !cloudProviderView.authed && cloudProviderView.info.authMode !== "apikey"
         width: parent.width
         textFormat: Text.PlainText
         text: cloudStrings.t("cloud.signInColabDesc")
@@ -3058,6 +3058,105 @@ Panel {
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
         wrapMode: Text.Wrap
+      }
+
+      Column {
+        visible: !cloudProviderView.authed && cloudProviderView.info.authMode === "apikey"
+        width: parent.width
+        spacing: Style.space(8)
+
+        Text {
+          width: parent.width
+          textFormat: Text.PlainText
+          text: cloudStrings.t("cloud.signInRunPodDesc")
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+
+        TextField {
+          id: cloudApiKeyField
+          width: parent.width
+          placeholderText: Commons.I18n.t("agents.placeholderApiKey")
+          password: true
+          enabled: !cloudModels.keyLoginBusy
+          foreground: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.body
+          function submit() {
+            if (text.trim() === "" || cloudModels.keyLoginBusy) return
+            cloudModels.loginWithKey(add.selectedCloudProvider, text)
+          }
+          Keys.onReturnPressed: function(event) { submit(); event.accepted = true }
+          Keys.onEnterPressed: function(event) { submit(); event.accepted = true }
+          Keys.onEscapePressed: function(event) { add.selectedCloudProvider = ""; event.accepted = true }
+          onVisibleChanged: {
+            if (visible) {
+              cloudModels.keyLoginError = ""
+              forceActiveFocus()
+            } else {
+              text = ""
+            }
+          }
+        }
+
+        Row {
+          width: parent.width
+          spacing: Style.space(8)
+
+          Rectangle {
+            id: cloudApiKeySubmitBtn
+            implicitWidth: cloudApiKeySubmitLabel.implicitWidth + Style.space(18)
+            implicitHeight: cloudApiKeySubmitLabel.implicitHeight + Style.space(10)
+            radius: Style.cornerRadius
+            opacity: (cloudModels.keyLoginBusy || cloudApiKeyField.text.trim() === "") ? 0.5 : 1.0
+            color: cloudApiKeySubmitMouse.containsMouse ? root.alpha(Commons.Color.accent, 0.22) : root.alpha(Commons.Color.accent, 0.14)
+            border.width: Style.spacing.hairline
+            border.color: root.alpha(Commons.Color.accent, 0.45)
+
+            Text {
+              id: cloudApiKeySubmitLabel
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: cloudModels.keyLoginBusy ? cloudStrings.t("cloud.signingIn") : cloudStrings.t("cloud.signInAction")
+              color: Commons.Color.accent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+            }
+
+            MouseArea {
+              id: cloudApiKeySubmitMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: cloudApiKeyField.submit()
+            }
+          }
+        }
+
+        Text {
+          visible: cloudModels.keyLoginError !== ""
+          width: parent.width
+          textFormat: Text.PlainText
+          text: cloudModels.keyLoginError
+          color: root.urgent
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+      }
+
+      Text {
+        visible: cloudProviderView.authed && cloudProviderView.offers.length === 0
+        width: parent.width
+        textFormat: Text.PlainText
+        text: cloudStrings.t("cloud.connectedNoRecipes")
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.WordWrap
       }
 
       Repeater {

@@ -42,7 +42,8 @@
         "fireworks": { "enabled": true },
         "synthetic": { "enabled": true },
         "local": { "enabled": true },
-        "colab": { "enabled": true }
+        "colab": { "enabled": true },
+        "runpod": { "enabled": true }
       },
       "refreshIntervalSec": 900,
       "cloudIdleStopMinutes": 15,

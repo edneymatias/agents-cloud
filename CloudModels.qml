@@ -22,16 +22,21 @@ Item {
   }
   readonly property string engineScript: pluginDir + "/engine/cloud_ai.py"
   readonly property string collectorScript: pluginDir + "/engine/collector_colab.py"
+  readonly property string runpodCollectorScript: pluginDir + "/engine/collector_runpod.py"
 
   property var cloudStatus: ({ models: {}, last: null })
   property var cloudRecipes: []
   property var cloudUsage: ({})
   property var cloudModels: cloudStatus && cloudStatus.models ? cloudStatus.models : ({})
+  property bool keyLoginBusy: false
+  property string keyLoginError: ""
 
   function providerBalanceText(providerId) {
     var entry = (cloudUsage || {})[String(providerId || "").toLowerCase()]
     if (!entry || typeof entry.remaining !== "number") return ""
-    return Commons.I18n.formatNumber(entry.remaining, 0) + " " + String(entry.unit || "CU")
+    var unit = String(entry.unit || "CU")
+    if (unit === "USD") return "$" + Commons.I18n.formatNumber(entry.remaining, 2)
+    return Commons.I18n.formatNumber(entry.remaining, 0) + " " + unit
   }
 
   readonly property var cloudTextModels: {
@@ -46,7 +51,8 @@ Item {
   }
 
   readonly property var cloudProviders: [
-    { id: "colab", name: "Colab", fullName: "Google Colab", iconId: "colab" }
+    { id: "colab", name: "Colab", fullName: "Google Colab", iconId: "colab", authMode: "oauth" },
+    { id: "runpod", name: "RunPod", fullName: "RunPod", iconId: "runpod", authMode: "apikey" }
   ]
 
   function providerInfo(providerId) {
@@ -195,6 +201,49 @@ Item {
     onExited: forceNext = false
   }
 
+  Process {
+    id: runpodUsageRefreshProc
+    property bool forceNext: false
+    command: forceNext
+      ? ["python3", root.runpodCollectorScript, "--write", "--force"]
+      : ["python3", root.runpodCollectorScript, "--write"]
+    onExited: forceNext = false
+  }
+
+  Process {
+    id: keyLoginProc
+    property string targetProvider: "runpod"
+    property string pendingKey: ""
+    property string errBuf: ""
+    stdinEnabled: true
+    command: ["python3", root.engineScript, "login", targetProvider, "--key-stdin"]
+    stderr: SplitParser {
+      onRead: function(line) {
+        var clean = String(line || "").replace(/^Error:\s*/, "").trim()
+        if (clean !== "") keyLoginProc.errBuf = clean
+      }
+    }
+    onRunningChanged: {
+      if (running && pendingKey !== "") {
+        var k = pendingKey
+        pendingKey = ""
+        keyLoginProc.write(k + "\n")
+      }
+    }
+    onExited: function(exitCode) {
+      root.keyLoginBusy = false
+      if (exitCode === 0) {
+        root.keyLoginError = ""
+        usageFile.reload()
+        listFile.reload()
+        root.refreshUsage(true)
+      } else {
+        root.keyLoginError = errBuf !== "" ? errBuf : "Sign-in failed"
+      }
+      errBuf = ""
+    }
+  }
+
   Timer {
     id: usageTimer
     interval: Math.max(60, root.usageRefreshSec) * 1000
@@ -213,9 +262,25 @@ Item {
   }
 
   function refreshUsage(force) {
-    if (usageRefreshProc.running) return
-    usageRefreshProc.forceNext = !!force
-    usageRefreshProc.running = true
+    if (!usageRefreshProc.running) {
+      usageRefreshProc.forceNext = !!force
+      usageRefreshProc.running = true
+    }
+    if (!runpodUsageRefreshProc.running) {
+      runpodUsageRefreshProc.forceNext = !!force
+      runpodUsageRefreshProc.running = true
+    }
+  }
+
+  function loginWithKey(providerId, apiKey) {
+    var key = String(apiKey || "").trim()
+    if (key === "" || keyLoginProc.running) return
+    keyLoginError = ""
+    keyLoginBusy = true
+    keyLoginProc.errBuf = ""
+    keyLoginProc.targetProvider = String(providerId || "runpod")
+    keyLoginProc.pendingKey = key
+    keyLoginProc.running = true
   }
 
   function startModel(recipeId) {
