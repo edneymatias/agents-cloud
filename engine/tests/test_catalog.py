@@ -34,11 +34,15 @@ class TestCatalog(unittest.TestCase):
             self.assertIn(rt, self.catalog.runtimes, f"Missing runtime {rt} for {rid}")
             script = self.catalog.runtimes[rt].get("bootstrap_script") or ""
             self.assertTrue(script)
-            # v2.0 zero-compile contract: no remote git builds, cmake, or curl-pipe-shell.
+            # v2.0 zero-compile & zero-unpinned-install contract:
+            # no remote git builds, cmake, curl-pipe-shell, or pip/unpinned Python package installs.
             self.assertNotIn("git clone", script, f"Found git clone in {rt}")
             self.assertNotIn("git fetch", script, f"Found git fetch in {rt}")
             self.assertNotIn("cmake ", script, f"Found cmake in {rt}")
             self.assertNotRegex(script, r"\|\s*(?:ba)?sh\b", f"Found curl-pipe-shell in {rt}")
+            self.assertNotRegex(script, r"\bpip3?\b.*\binstall\b", f"Found pip install in {rt}")
+            self.assertNotRegex(script, r"\buv\s+pip\b", f"Found uv pip in {rt}")
+            self.assertNotIn("huggingface_hub", script, f"Found huggingface_hub dependency in {rt}")
             self.assertIn("sha256sum -c", script, f"Missing SHA-256 verification in {rt}")
 
     def test_best_recommendations(self) -> None:
