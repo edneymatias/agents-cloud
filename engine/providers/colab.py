@@ -817,16 +817,6 @@ nohup /content/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SECON
         detail = summarize_colab_error(proc.stderr or proc.stdout or "", "")
         raise DriverError(detail or f"Failed to stop Colab session {session_id} (exit {proc.returncode})")
 
-    def kill_pid(self, pid: int | None) -> None:
-        if not pid:
-            return
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            pass
-
     def logs(self, session_id: str, lines: int = 100) -> str:
         # Prefer local captured bootstrap/tunnel log matching session_id or recipe.
         if self.log_dir.is_dir():

@@ -212,37 +212,64 @@ def _proc_cmdline(pid: int) -> list[str]:
     return [part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part]
 
 
-def _pid_matches(pid: Any, expected_start: Any = None, expected_role: str | None = None) -> bool:
-    """Verify pid is alive and still refers to our worker (not an unrelated reused PID)."""
+def _pid_matches(
+    pid: Any,
+    expected_start: Any = None,
+    expected_role: str | None = None,
+    *,
+    rid: str | None = None,
+    session_id: str | None = None,
+    internal_port: Any = None,
+) -> bool:
+    """Verify pid is alive, has matching Linux starttime ticks, and matches our exact worker cmdline.
+
+    Legacy worker records without `expected_start` ticks are never considered verified and will
+    not be signaled (preventing PID-reuse signals to unrelated processes such as user SSH sessions).
+    """
+    if not isinstance(expected_start, int) or expected_start <= 0:
+        return False
     if not _pid_alive(pid):
         return False
-    if isinstance(expected_start, int):
-        actual_start = _proc_starttime(pid)
-        if actual_start is None or actual_start != expected_start:
-            return False
+    actual_start = _proc_starttime(pid)
+    if actual_start is None or actual_start != expected_start:
+        return False
     if expected_role:
         cmdline = _proc_cmdline(pid)
         if not cmdline:
             return False
         joined = " ".join(cmdline)
         if expected_role == "runner":
-            if "cloud_ai.py" not in joined:
+            if "cloud_ai.py" not in joined or not any(tok in cmdline for tok in ("use", "start")):
+                return False
+            if rid and rid not in cmdline:
                 return False
         elif expected_role == "watchdog":
             if "cloud_ai.py" not in joined or "_watchdog" not in cmdline:
                 return False
+            if rid and rid not in cmdline:
+                return False
         elif expected_role == "tunnel":
-            exe = Path(cmdline[0]).name.lower()
-            if exe not in ("ssh", "colab") and "colab" not in joined and "ssh" not in joined:
+            # Require our exact tunnel fingerprint (session id, dedicated SSH key path, or bound port).
+            has_session = bool(session_id) and str(session_id) in joined
+            has_port = isinstance(internal_port, int) and internal_port > 0 and f"127.0.0.1:{internal_port}:" in joined
+            has_key = "omarchy/cloud-models/id_ed25519" in joined
+            if not (has_session or has_port or has_key):
                 return False
     return True
 
 
-def _terminate_worker(entry: dict[str, Any], pid_key: str, role: str) -> None:
+def _terminate_worker(entry: dict[str, Any], pid_key: str, role: str, rid: str | None = None) -> None:
     pid = entry.get(pid_key)
     if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
         return
-    if not _pid_matches(pid, entry.get(f"{pid_key}_start"), role):
+    if not _pid_matches(
+        pid,
+        entry.get(f"{pid_key}_start"),
+        role,
+        rid=rid or entry.get("recipe"),
+        session_id=entry.get("session_id"),
+        internal_port=entry.get("internal_port"),
+    ):
         return
     try:
         os.kill(pid, signal.SIGTERM)
@@ -258,10 +285,10 @@ def _reconcile_stale_pids(status: dict[str, Any]) -> dict[str, Any]:
             continue
         unit = m.get("unit")
         dead_activating = unit == "activating" and not _pid_matches(
-            m.get("runner_pid"), m.get("runner_pid_start"), "runner"
+            m.get("runner_pid"), m.get("runner_pid_start"), "runner", rid=rid
         )
         dead_active = unit == "active" and not _pid_matches(
-            m.get("watchdog_pid"), m.get("watchdog_pid_start"), "watchdog"
+            m.get("watchdog_pid"), m.get("watchdog_pid_start"), "watchdog", rid=rid
         )
         if dead_activating or dead_active:
             sid = m.get("session_id")
@@ -428,6 +455,37 @@ def cmd_use(args: argparse.Namespace) -> int:
         print(f"Error: Unknown runtime '{runtime_id}' for recipe '{rid}'", file=sys.stderr)
         return 1
 
+    def _guard_existing_session(cur_status: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        """Block starting a new session if this recipe still holds an active or unconfirmed remote session."""
+        existing = (cur_status.get("models") or {}).get(rid)
+        if not isinstance(existing, dict):
+            return True, cur_status
+        if existing.get("unit") == "activating" and _pid_matches(
+            existing.get("runner_pid"), existing.get("runner_pid_start"), "runner", rid=rid
+        ):
+            print(f"Error: {rid} is already starting.", file=sys.stderr)
+            return False, cur_status
+        prev_sid = existing.get("session_id")
+        if prev_sid:
+            ok, stop_err = _stop_one(rid, cur_status)
+            cur_status = load_cloud_status()
+            if not ok:
+                msg = f"Previous session {prev_sid} could not be confirmed stopped ({stop_err}); refusing to replace it."
+                print(f"Error: {msg}", file=sys.stderr)
+                _notify(
+                    f"{existing.get('name', rid)} previous session still active",
+                    msg,
+                    urgency="critical",
+                    glyph="󰀪",
+                    image=_provider_icon_path(str(existing.get("provider") or target["provider"])),
+                )
+                return False, cur_status
+        return True, cur_status
+
+    ok_to_start, status = _guard_existing_session(load_cloud_status())
+    if not ok_to_start:
+        return 1
+
     if args.detach:
         cmd = [sys.executable, str(Path(__file__).resolve()), "use", rid]
         if args.provider:
@@ -452,7 +510,9 @@ def cmd_use(args: argparse.Namespace) -> int:
     kind = catalog.recipe_kind(recipe)
     endpoint = f"http://127.0.0.1:{local_port}" if kind in ("image", "video", "music") else f"http://127.0.0.1:{local_port}/v1"
 
-    status = load_cloud_status()
+    ok_to_start, status = _guard_existing_session(load_cloud_status())
+    if not ok_to_start:
+        return 1
     now_ms = int(time.time() * 1000)
     base_entry: dict[str, Any] = {
         "recipe": rid,
@@ -522,6 +582,7 @@ def cmd_use(args: argparse.Namespace) -> int:
         )
 
     session = None
+    tunnel = None
     try:
         _, api_key = ensure_api_key()
         session, driver, provider_id, gpu = _allocate_with_wait(
@@ -603,8 +664,21 @@ def cmd_use(args: argparse.Namespace) -> int:
         err = " ".join(str(exc).split())
         if len(err) > 100:
             err = err[:97] + "..."
-        session_cleared = True
-        if session:
+        if tunnel and tunnel.pid:
+            _terminate_worker(
+                {
+                    "recipe": rid,
+                    "session_id": session.session_id if session else None,
+                    "internal_port": session.internal_tunnel_port if session else None,
+                    "tunnel_pid": tunnel.pid,
+                    "tunnel_pid_start": _proc_starttime(tunnel.pid),
+                },
+                "tunnel_pid",
+                "tunnel",
+                rid=rid,
+            )
+        session_cleared = session is not None
+        if session is not None:
             try:
                 driver.stop(session.session_id)
             except Exception as stop_exc:
@@ -612,13 +686,15 @@ def cmd_use(args: argparse.Namespace) -> int:
                 err = f"{err} (remote stop unconfirmed: {stop_exc})"
         fail_patch: dict[str, Any] = {
             "unit": "failed",
-            "phase": "failed" if session_cleared else "stop_failed",
+            "phase": "failed" if (session is None or session_cleared) else "stop_failed",
             "error": err,
             "runner_pid": None,
             "runner_pid_start": None,
             "since_ms": None,
         }
-        if session_cleared:
+        # Only clear session_id when a newly allocated session was confirmed stopped;
+        # never wipe any pre-existing unconfirmed session handle on failure.
+        if session is not None and session_cleared:
             fail_patch["session_id"] = None
         _update_model_entry(status, rid, fail_patch)
         _notify(
@@ -642,9 +718,9 @@ def _stop_one(rid: str, status: dict[str, Any]) -> tuple[bool, str]:
         return True, ""
     status = _update_model_entry(status, rid, {"unit": "deactivating", "since_ms": int(time.time() * 1000)})
 
-    _terminate_worker(entry, "runner_pid", "runner")
-    _terminate_worker(entry, "watchdog_pid", "watchdog")
-    _terminate_worker(entry, "tunnel_pid", "tunnel")
+    _terminate_worker(entry, "runner_pid", "runner", rid=rid)
+    _terminate_worker(entry, "watchdog_pid", "watchdog", rid=rid)
+    _terminate_worker(entry, "tunnel_pid", "tunnel", rid=rid)
 
     session_id = entry.get("session_id")
     provider_id = entry.get("provider")
