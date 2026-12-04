@@ -206,6 +206,112 @@ class TestStopAndPidSafety(unittest.TestCase):
         self.assertEqual(saved["reservation_id"], res1)
         self.assertIsNone(saved.get("session_id"))
 
+    def test_stop_during_inflight_allocation_keeps_cancellation_pending_without_sigterm(self) -> None:
+        status = {
+            "schema": 1,
+            "models": {
+                "inkling-2-mini-colab": {
+                    "recipe": "inkling-2-mini-colab",
+                    "name": "Inkling 2 Mini",
+                    "provider": "colab",
+                    "unit": "activating",
+                    "phase": "allocating",
+                    "runner_pid": 55555,
+                    "runner_pid_start": 99999,
+                    "reservation_id": "res-in-flight",
+                    "session_id": None,
+                }
+            },
+            "providers": {},
+            "last": None,
+        }
+        cloud_ai.save_cloud_status(status, sync_bridge=False)
+
+        with mock.patch.object(cloud_ai, "_pid_matches", return_value=True):
+            with mock.patch("os.kill") as m_kill:
+                ok, msg = cloud_ai._stop_one("inkling-2-mini-colab", status, cancel_wait_s=0.0)
+
+        self.assertFalse(ok)
+        self.assertIn("pending", msg.lower())
+        m_kill.assert_not_called()
+        saved = cloud_ai.load_cloud_status()["models"]["inkling-2-mini-colab"]
+        self.assertEqual(saved["unit"], "deactivating")
+        self.assertEqual(saved["phase"], "cancelling")
+        self.assertTrue(saved["cancel_requested"])
+        self.assertEqual(saved["reservation_id"], "res-in-flight")
+        self.assertEqual(saved["runner_pid"], 55555)
+
+    def test_cmd_use_records_and_stops_session_when_cancelled_mid_provision(self) -> None:
+        from engine.providers.base import SessionHandle
+
+        fake_drv = mock.Mock()
+        fake_drv.stop.side_effect = DriverError("transient stop error")
+
+        def fake_allocate(*_args, **_kwargs):
+            # Simulate Stop arriving while provision() is in flight on the provider.
+            def _mark_cancel(rec):
+                rec["models"]["inkling-2-mini-colab"]["cancel_requested"] = True
+                rec["models"]["inkling-2-mini-colab"]["unit"] = "deactivating"
+
+            cloud_ai.mutate_cloud_status(_mark_cancel, sync_bridge=False)
+            sess = SessionHandle(
+                provider="colab",
+                session_id="sess-created-during-cancel",
+                gpu="A100",
+                recipe_id="inkling-2-mini-colab",
+                remote_port=8888,
+                local_port=18110,
+                log_path="/tmp/test.log",
+            )
+            return sess, fake_drv, "colab", "A100"
+
+        with mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv):
+            with mock.patch.object(cloud_ai, "_allocate_with_wait", side_effect=fake_allocate):
+                with mock.patch.object(cloud_ai, "_notify"):
+                    rc = cloud_ai.cmd_use(
+                        argparse.Namespace(
+                            recipe="inkling-2-mini-colab",
+                            kind=None,
+                            provider="colab",
+                            detach=False,
+                            idle_stop_minutes=15,
+                        )
+                    )
+
+        self.assertEqual(rc, 1)
+        fake_drv.stop.assert_called_once_with("sess-created-during-cancel")
+        saved = cloud_ai.load_cloud_status()["models"]["inkling-2-mini-colab"]
+        self.assertEqual(saved["session_id"], "sess-created-during-cancel")
+        self.assertEqual(saved["unit"], "failed")
+        self.assertEqual(saved["phase"], "stop_failed")
+        self.assertFalse(saved["cancel_requested"])
+
+    def test_reconcile_marks_stop_failed_if_cancelled_runner_dies_before_confirming(self) -> None:
+        status = {
+            "schema": 1,
+            "models": {
+                "inkling-2-mini-colab": {
+                    "recipe": "inkling-2-mini-colab",
+                    "name": "Inkling 2 Mini",
+                    "provider": "colab",
+                    "unit": "deactivating",
+                    "phase": "cancelling",
+                    "cancel_requested": True,
+                    "runner_pid": 999999,
+                    "runner_pid_start": 12345,
+                    "session_id": None,
+                }
+            },
+            "providers": {},
+            "last": None,
+        }
+        with mock.patch.object(cloud_ai, "_pid_matches", return_value=False):
+            updated = cloud_ai._reconcile_stale_pids(status)
+
+        entry = updated["models"]["inkling-2-mini-colab"]
+        self.assertEqual(entry["unit"], "failed")
+        self.assertEqual(entry["phase"], "stop_failed")
+
     def test_reconcile_stale_pids_preserves_session_id_on_stop_failure(self) -> None:
         status = {
             "schema": 1,

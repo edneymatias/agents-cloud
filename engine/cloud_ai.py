@@ -49,6 +49,14 @@ def _is_capacity_error(err: Exception | str) -> bool:
     return any(tok in low for tok in ("503", "unavailable", "timed out", "capacity"))
 
 
+class _AllocationCancelled(RuntimeError):
+    """Raised when cancellation is observed before a provider session is allocated."""
+
+
+class _SessionCancelled(RuntimeError):
+    """Raised when cancellation is observed after a provider session was allocated."""
+
+
 def _allocate_with_wait(
     targets: list[dict[str, Any]],
     rid: str,
@@ -60,6 +68,7 @@ def _allocate_with_wait(
     clock_fn: Callable[[], float] = time.monotonic,
     jitter_fn: Callable[[], int] = lambda: random.randint(-5, 5),
     driver_getter: Callable[[str], Any] = get_driver,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> tuple[Any, Any, str, str]:
     """Allocate a cloud GPU across fallback targets, politely waiting for capacity.
 
@@ -72,8 +81,12 @@ def _allocate_with_wait(
     round_idx = 0
 
     while True:
+        if should_cancel and should_cancel():
+            raise _AllocationCancelled("Allocation cancelled before provisioning.")
         saw_capacity_block = False
         for idx, cand in enumerate(targets):
+            if should_cancel and should_cancel():
+                raise _AllocationCancelled("Allocation cancelled before provisioning.")
             cand_provider = str(cand["provider"])
             cand_gpu = str(cand["gpu"])
             cand_driver = driver_getter(cand_provider)
@@ -84,6 +97,9 @@ def _allocate_with_wait(
             if avail is False:
                 saw_capacity_block = True
                 continue
+
+            if should_cancel and should_cancel():
+                raise _AllocationCancelled("Allocation cancelled before provisioning.")
 
             try:
                 session = cand_driver.provision(gpu=cand_gpu, recipe_id=rid, on_progress=on_progress)
@@ -107,7 +123,16 @@ def _allocate_with_wait(
             0.05,
             f"Waiting for GPU — retrying in {wait_s}s ({mins_left}m left)",
         )
-        sleep_fn(wait_s)
+        if should_cancel and sleep_fn is time.sleep:
+            slept = 0.0
+            while slept < wait_s:
+                if should_cancel():
+                    raise _AllocationCancelled("Allocation cancelled while waiting for GPU.")
+                step = min(1.0, wait_s - slept)
+                sleep_fn(step)
+                slept += step
+        else:
+            sleep_fn(wait_s)
         round_idx += 1
 
 
@@ -280,13 +305,13 @@ def _terminate_worker(entry: dict[str, Any], pid_key: str, role: str, rid: str |
 
 
 def _reconcile_stale_pids(status: dict[str, Any]) -> dict[str, Any]:
-    """Reset models stuck in activating/active when their local runner/watchdog died (e.g. after reboot)."""
+    """Reset models stuck in activating/deactivating/active when their local worker died (e.g. after reboot)."""
     changed = False
     for rid, m in (status.get("models") or {}).items():
         if not isinstance(m, dict):
             continue
         unit = m.get("unit")
-        dead_activating = unit == "activating" and not _pid_matches(
+        dead_activating = unit in ("activating", "deactivating") and m.get("runner_pid") is not None and not _pid_matches(
             m.get("runner_pid"), m.get("runner_pid_start"), "runner", rid=rid
         )
         dead_active = unit == "active" and not _pid_matches(
@@ -307,6 +332,9 @@ def _reconcile_stale_pids(status: dict[str, Any]) -> dict[str, Any]:
                 except Exception as exc:
                     stop_ok = False
                     stop_err = str(exc) or "Remote stop failed"
+            elif dead_activating and m.get("cancel_requested"):
+                stop_ok = False
+                stop_err = "Allocation worker exited before confirming cancellation; check provider sessions"
             m["progress"] = None
             m["runner_pid"] = None
             m["runner_pid_start"] = None
@@ -315,14 +343,17 @@ def _reconcile_stale_pids(status: dict[str, Any]) -> dict[str, Any]:
             m["tunnel_pid"] = None
             m["tunnel_pid_start"] = None
             m["since_ms"] = None
+            m["cancel_requested"] = False
             if stop_ok:
                 m["unit"] = "inactive"
                 m["phase"] = "stopped"
                 m["session_id"] = None
+                m["reservation_id"] = None
                 m["error"] = ""
             else:
                 m["unit"] = "failed"
                 m["phase"] = "stop_failed"
+                m["reservation_id"] = None
                 m["error"] = f"Stop unconfirmed: {stop_err}"
             changed = True
     if changed:
@@ -428,12 +459,15 @@ def _update_model_entry(
     *,
     expected_reservation: str | None = None,
     set_last: bool = False,
+    reject_if_cancelled: bool = False,
 ) -> dict[str, Any]:
     def _apply(rec: dict[str, Any]) -> None:
         models = rec.setdefault("models", {})
         current = dict(models.get(rid) or {})
         if expected_reservation is not None and current.get("reservation_id") != expected_reservation:
             raise _ReservationLostError(f"Reservation for {rid} was superseded.")
+        if reject_if_cancelled and current.get("cancel_requested"):
+            raise _SessionCancelled(f"Cancellation requested for {rid}.")
         current.update(patch)
         models[rid] = current
         if set_last:
@@ -522,6 +556,9 @@ def cmd_use(args: argparse.Namespace) -> int:
         existing = (cur_status.get("models") or {}).get(rid)
         if not isinstance(existing, dict):
             return True, cur_status
+        if existing.get("unit") == "deactivating" or existing.get("cancel_requested"):
+            print(f"Error: {rid} has a pending stop/cancellation; wait for it to finish.", file=sys.stderr)
+            return False, cur_status
         if existing.get("unit") == "activating" and _pid_matches(
             existing.get("runner_pid"), existing.get("runner_pid_start"), "runner", rid=rid
         ):
@@ -613,13 +650,29 @@ def cmd_use(args: argparse.Namespace) -> int:
         },
     }
     try:
-        status, reservation_id = _reserve_recipe(rid, base_entry)
+        status, reservation_id = _reserve_recipe(rid, {**base_entry, "cancel_requested": False})
     except _ReservationConflict as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
+    cancel_flag = [False]
+
+    def _on_cancel_signal(_signum: int, _frame: Any) -> None:
+        cancel_flag[0] = True
+
+    prev_sigterm = signal.signal(signal.SIGTERM, _on_cancel_signal)
+    prev_sigint = signal.signal(signal.SIGINT, _on_cancel_signal)
+
+    def _is_cancelled() -> bool:
+        if cancel_flag[0]:
+            return True
+        cur = (load_cloud_status().get("models") or {}).get(rid)
+        return isinstance(cur, dict) and bool(cur.get("cancel_requested"))
+
     def on_progress(phase: str, frac: float | None, detail: str) -> None:
         nonlocal status
+        if _is_cancelled():
+            return
         status = _update_model_entry(
             status,
             rid,
@@ -651,6 +704,7 @@ def cmd_use(args: argparse.Namespace) -> int:
 
     session = None
     tunnel = None
+    wd_proc = None
     try:
         _, api_key = ensure_api_key()
         session, driver, provider_id, gpu = _allocate_with_wait(
@@ -658,22 +712,30 @@ def cmd_use(args: argparse.Namespace) -> int:
             rid=rid,
             on_target_switch=on_target_switch,
             on_progress=on_progress,
+            should_cancel=_is_cancelled,
         )
+        # Always persist the newly created provider session_id before checking cancellation.
         status = _update_model_entry(
             status,
             rid,
             {"session_id": session.session_id, "log_path": session.log_path},
             expected_reservation=reservation_id,
         )
+        if _is_cancelled():
+            raise _SessionCancelled("Stop requested during allocation.")
 
         bootstrap_recipe = dict(recipe)
         bootstrap_recipe["_idle_stop_minutes"] = idle_mins
         driver.bootstrap(session, runtime, bootstrap_recipe, api_key=api_key, on_progress=on_progress)
+        if _is_cancelled():
+            raise _SessionCancelled("Stop requested during bootstrap.")
 
         internal_port = _find_free_port()
         tunnel = driver.open_tunnel(session, remote_port=remote_port, local_port=internal_port)
         session.internal_tunnel_port = internal_port
         session.local_port = local_port
+        if _is_cancelled():
+            raise _SessionCancelled("Stop requested during tunnel setup.")
 
         # Spawn watchdog process in background to keep local_port active and auto-stop on idle.
         wd_proc = subprocess.Popen(
@@ -702,6 +764,7 @@ def cmd_use(args: argparse.Namespace) -> int:
                 "phase": "ready",
                 "progress": 1.0,
                 "error": "",
+                "cancel_requested": False,
                 "runner_pid": None,
                 "runner_pid_start": None,
                 "tunnel_pid": tunnel.pid,
@@ -713,6 +776,7 @@ def cmd_use(args: argparse.Namespace) -> int:
             },
             expected_reservation=reservation_id,
             set_last=True,
+            reject_if_cancelled=True,
         )
         _refresh_list(catalog, status)
         if kind in ("image", "video"):
@@ -734,10 +798,92 @@ def cmd_use(args: argparse.Namespace) -> int:
         )
         print(f"Ready: {rid} at {endpoint} (auto-stop after {idle_mins} min idle)")
         return 0
+    except _AllocationCancelled:
+        # Confirmed no provider session was created before cancellation.
+        try:
+            _update_model_entry(
+                status,
+                rid,
+                {
+                    "unit": "inactive",
+                    "phase": "stopped",
+                    "progress": None,
+                    "error": "",
+                    "cancel_requested": False,
+                    "runner_pid": None,
+                    "runner_pid_start": None,
+                    "reservation_id": None,
+                    "session_id": None,
+                    "since_ms": None,
+                },
+                expected_reservation=reservation_id,
+            )
+        except _ReservationLostError:
+            pass
+        return 0
+    except _SessionCancelled:
+        if wd_proc and wd_proc.pid:
+            _terminate_worker(
+                {"recipe": rid, "watchdog_pid": wd_proc.pid, "watchdog_pid_start": _proc_starttime(wd_proc.pid)},
+                "watchdog_pid",
+                "watchdog",
+                rid=rid,
+            )
+        if tunnel and tunnel.pid:
+            _terminate_worker(
+                {
+                    "recipe": rid,
+                    "session_id": session.session_id if session else None,
+                    "internal_port": session.internal_tunnel_port if session else None,
+                    "tunnel_pid": tunnel.pid,
+                    "tunnel_pid_start": _proc_starttime(tunnel.pid),
+                },
+                "tunnel_pid",
+                "tunnel",
+                rid=rid,
+            )
+        stop_ok = True
+        stop_err = ""
+        if session is not None:
+            try:
+                driver.stop(session.session_id)
+            except Exception as stop_exc:
+                stop_ok = False
+                stop_err = str(stop_exc) or "Remote stop failed"
+        cancel_patch: dict[str, Any] = {
+            "unit": "inactive" if stop_ok else "failed",
+            "phase": "stopped" if stop_ok else "stop_failed",
+            "progress": None,
+            "error": "" if stop_ok else f"Stop unconfirmed: {stop_err}",
+            "cancel_requested": False,
+            "runner_pid": None,
+            "runner_pid_start": None,
+            "tunnel_pid": None,
+            "tunnel_pid_start": None,
+            "watchdog_pid": None,
+            "watchdog_pid_start": None,
+            "reservation_id": None,
+            "since_ms": None,
+        }
+        if stop_ok:
+            cancel_patch["session_id"] = None
+        try:
+            _update_model_entry(status, rid, cancel_patch, expected_reservation=reservation_id)
+        except _ReservationLostError:
+            if session is not None and not stop_ok:
+                _record_unconfirmed_session(session.session_id, provider_id, rid, stop_err)
+        return 0 if stop_ok else 1
     except Exception as exc:
         err = " ".join(str(exc).split())
         if len(err) > 100:
             err = err[:97] + "..."
+        if wd_proc and wd_proc.pid:
+            _terminate_worker(
+                {"recipe": rid, "watchdog_pid": wd_proc.pid, "watchdog_pid_start": _proc_starttime(wd_proc.pid)},
+                "watchdog_pid",
+                "watchdog",
+                rid=rid,
+            )
         if tunnel and tunnel.pid:
             _terminate_worker(
                 {
@@ -762,6 +908,7 @@ def cmd_use(args: argparse.Namespace) -> int:
             "unit": "failed",
             "phase": "failed" if (session is None or session_cleared) else "stop_failed",
             "error": err,
+            "cancel_requested": False,
             "runner_pid": None,
             "runner_pid_start": None,
             "reservation_id": None if (session is None or session_cleared) else reservation_id,
@@ -789,29 +936,59 @@ def cmd_use(args: argparse.Namespace) -> int:
         )
         print(f"Error: {err}", file=sys.stderr)
         return 1
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGINT, prev_sigint)
 
 
-def _stop_one(rid: str, status: dict[str, Any]) -> tuple[bool, str]:
+def _stop_one(rid: str, status: dict[str, Any], *, cancel_wait_s: float = 3.0) -> tuple[bool, str]:
     stop_token = secrets.token_hex(8)
 
-    def _begin_stop(rec: dict[str, Any]) -> dict[str, Any] | None:
+    def _begin_stop(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
         models = rec.setdefault("models", {})
         cur = models.get(rid)
         if not isinstance(cur, dict):
-            return None
+            return "absent", None
         snapshot = dict(cur)
+        # If an allocation/startup worker is still running, never SIGTERM it mid-provision
+        # or clear its reservation: request cooperative cancellation and keep cancellation
+        # pending until the worker records & stops any created session (or confirms none).
+        runner_alive = cur.get("unit") in ("activating", "deactivating") and _pid_matches(
+            cur.get("runner_pid"), cur.get("runner_pid_start"), "runner", rid=rid
+        )
+        if runner_alive:
+            cur = dict(cur)
+            cur["cancel_requested"] = True
+            cur["unit"] = "deactivating"
+            cur["phase"] = "cancelling"
+            models[rid] = cur
+            return "cancel_pending", snapshot
+
         cur = dict(cur)
         cur["unit"] = "deactivating"
+        cur["cancel_requested"] = False
         cur["reservation_id"] = stop_token
         cur["since_ms"] = int(time.time() * 1000)
         models[rid] = cur
-        return snapshot
+        return "stop_now", snapshot
 
-    status, entry = mutate_cloud_status(_begin_stop, sync_bridge=True)
-    if not isinstance(entry, dict):
+    status, (action, entry) = mutate_cloud_status(_begin_stop, sync_bridge=True)
+    if action == "absent" or not isinstance(entry, dict):
         return True, ""
 
-    _terminate_worker(entry, "runner_pid", "runner", rid=rid)
+    if action == "cancel_pending":
+        deadline = time.monotonic() + max(0.0, cancel_wait_s)
+        while time.monotonic() < deadline:
+            cur = (load_cloud_status().get("models") or {}).get(rid)
+            if not isinstance(cur, dict):
+                return True, ""
+            if cur.get("unit") == "inactive" and not cur.get("session_id") and not cur.get("cancel_requested"):
+                return True, ""
+            if cur.get("unit") == "failed":
+                return False, str(cur.get("error") or "Remote stop unconfirmed")
+            time.sleep(0.15)
+        return False, "Cancellation pending — waiting for in-flight allocation to finish and confirm stop"
+
     _terminate_worker(entry, "watchdog_pid", "watchdog", rid=rid)
     _terminate_worker(entry, "tunnel_pid", "tunnel", rid=rid)
 
@@ -835,6 +1012,7 @@ def _stop_one(rid: str, status: dict[str, Any]) -> tuple[bool, str]:
                 "phase": "stopped",
                 "progress": None,
                 "error": "",
+                "cancel_requested": False,
                 "runner_pid": None,
                 "runner_pid_start": None,
                 "tunnel_pid": None,
@@ -858,6 +1036,7 @@ def _stop_one(rid: str, status: dict[str, Any]) -> tuple[bool, str]:
             "phase": "stop_failed",
             "progress": None,
             "error": f"Stop unconfirmed: {stop_err}",
+            "cancel_requested": False,
             "runner_pid": None,
             "runner_pid_start": None,
             "tunnel_pid": None,
