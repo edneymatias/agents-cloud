@@ -1,3 +1,4 @@
+import os
 import socket
 import tempfile
 import threading
@@ -65,8 +66,10 @@ class TestWatchdog(unittest.TestCase):
         idled = threading.Event()
         with tempfile.TemporaryDirectory() as tmp:
             hold_dir = Path(tmp)
-            marker = hold_dir / "12345"
-            marker.write_text("12345", encoding="utf-8")
+            pid = os.getpid()
+            start = IdleWatchdogProxy._proc_starttime(pid)
+            marker = hold_dir / str(pid)
+            marker.write_text(f"{pid}:{start}\n" if start is not None else f"{pid}\n", encoding="utf-8")
 
             proxy = IdleWatchdogProxy(
                 listen_port=0,
@@ -85,6 +88,37 @@ class TestWatchdog(unittest.TestCase):
                 self.assertFalse(idled.is_set(), "Hold marker should prevent idle shutdown")
                 marker.unlink()
                 self.assertTrue(idled.wait(timeout=1.5), "Should shut down once hold is released")
+            finally:
+                proxy.stop()
+                upstream.close()
+
+    def test_stale_dead_hold_marker_is_purged_and_does_not_block_idle(self) -> None:
+        upstream, up_port = _start_echo_server()
+        idled = threading.Event()
+        with tempfile.TemporaryDirectory() as tmp:
+            hold_dir = Path(tmp)
+            # Dead PID marker and mismatched-starttime marker (simulating SIGKILL / PID reuse).
+            dead_marker = hold_dir / "9999999"
+            dead_marker.write_text("9999999:1\n", encoding="utf-8")
+            reused_marker = hold_dir / str(os.getpid())
+            reused_marker.write_text(f"{os.getpid()}:1\n", encoding="utf-8")
+
+            proxy = IdleWatchdogProxy(
+                listen_port=0,
+                target_port=up_port,
+                recipe_name="FLUX.2",
+                idle_timeout_s=0.25,
+                warn_before_s=0.1,
+                on_warn=lambda _rem: None,
+                on_idle=lambda: idled.set(),
+                hold_dir=hold_dir,
+                poll_interval_s=0.05,
+            )
+            try:
+                proxy.start()
+                self.assertTrue(idled.wait(timeout=1.5), "Stale hold markers must not disable idle shutdown")
+                self.assertFalse(dead_marker.exists())
+                self.assertFalse(reused_marker.exists())
             finally:
                 proxy.stop()
                 upstream.close()

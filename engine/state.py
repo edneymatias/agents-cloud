@@ -95,10 +95,9 @@ def save_cloud_status(record: dict[str, Any], sync_bridge: bool = True) -> dict[
         fcntl.flock(lock, fcntl.LOCK_EX)
         record["updated_ms"] = int(time.time() * 1000)
         write_atomic(sdir / "status.json", json.dumps(record, indent=2) + "\n")
-
-    if sync_bridge:
-        sync_agent_local_bridge(record)
-        sync_pi_cloud_extension(record)
+        if sync_bridge:
+            sync_agent_local_bridge(record)
+            sync_pi_cloud_extension(record)
     return record
 
 
@@ -122,10 +121,9 @@ def mutate_cloud_status(
             return record, None
         record["updated_ms"] = int(time.time() * 1000)
         write_atomic(sdir / "status.json", json.dumps(record, indent=2) + "\n")
-
-    if sync_bridge:
-        sync_agent_local_bridge(record)
-        sync_pi_cloud_extension(record)
+        if sync_bridge:
+            sync_agent_local_bridge(record)
+            sync_pi_cloud_extension(record)
     return record, result
 
 
@@ -187,7 +185,7 @@ def sync_agent_local_bridge(cloud_status: dict[str, Any]) -> None:
     ldir = local_state_dir()
     ldir.mkdir(parents=True, exist_ok=True)
     status_path = ldir / "status.json"
-    with (ldir / "status.lock").open("w", encoding="utf-8") as lock:
+    with (ldir / "status.lock").open("a+", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         local_data = read_json(status_path, default={})
         if not isinstance(local_data, dict):
