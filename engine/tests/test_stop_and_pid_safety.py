@@ -116,13 +116,66 @@ class TestStopAndPidSafety(unittest.TestCase):
                     cloud_ai._terminate_worker(entry, "runner_pid", "runner")
                     m_kill.assert_not_called()
 
-        # Even if starttime wasn't recorded, mismatched cmdline must prevent signaling.
-        entry_no_start = {"runner_pid": 99999}
+        # Legacy records without start ticks must NEVER be signaled even if cmdline looks like ssh/cloud_ai.py.
+        entry_legacy_ssh = {"tunnel_pid": 99999, "session_id": "sess-1", "internal_port": 41234}
         with mock.patch.object(cloud_ai, "_pid_alive", return_value=True):
-            with mock.patch.object(cloud_ai, "_proc_cmdline", return_value=["/usr/bin/firefox"]):
+            with mock.patch.object(cloud_ai, "_proc_cmdline", return_value=["ssh", "user@unrelated-host"]):
                 with mock.patch("os.kill") as m_kill:
-                    cloud_ai._terminate_worker(entry_no_start, "runner_pid", "runner")
+                    cloud_ai._terminate_worker(entry_legacy_ssh, "tunnel_pid", "tunnel", rid="inkling-2-mini-colab")
                     m_kill.assert_not_called()
+
+        # Even with matching start ticks, an unrelated SSH process without our tunnel fingerprint must not be signaled.
+        entry_unrelated_ssh = {
+            "tunnel_pid": 99999,
+            "tunnel_pid_start": 12345,
+            "session_id": "sess-1",
+            "internal_port": 41234,
+        }
+        with mock.patch.object(cloud_ai, "_pid_alive", return_value=True):
+            with mock.patch.object(cloud_ai, "_proc_starttime", return_value=12345):
+                with mock.patch.object(cloud_ai, "_proc_cmdline", return_value=["ssh", "user@unrelated-host"]):
+                    with mock.patch("os.kill") as m_kill:
+                        cloud_ai._terminate_worker(entry_unrelated_ssh, "tunnel_pid", "tunnel", rid="inkling-2-mini-colab")
+                        m_kill.assert_not_called()
+
+    def test_cmd_use_blocks_replacing_unconfirmed_session_id(self) -> None:
+        status = {
+            "schema": 1,
+            "models": {
+                "inkling-2-mini-colab": {
+                    "recipe": "inkling-2-mini-colab",
+                    "name": "Inkling 2 Mini",
+                    "provider": "colab",
+                    "session_id": "sess-unconfirmed-77",
+                    "unit": "failed",
+                    "phase": "stop_failed",
+                }
+            },
+            "providers": {},
+            "last": "inkling-2-mini-colab",
+        }
+        cloud_ai.save_cloud_status(status, sync_bridge=False)
+
+        fake_drv = mock.Mock()
+        fake_drv.stop.side_effect = DriverError("still unreachable")
+        with mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv):
+            with mock.patch.object(cloud_ai, "_notify"):
+                with mock.patch.object(cloud_ai, "_allocate_with_wait") as m_alloc:
+                    rc = cloud_ai.cmd_use(
+                        argparse.Namespace(
+                            recipe="inkling-2-mini-colab",
+                            kind=None,
+                            provider="colab",
+                            detach=False,
+                            idle_stop_minutes=15,
+                        )
+                    )
+
+        self.assertEqual(rc, 1)
+        m_alloc.assert_not_called()
+        saved = cloud_ai.load_cloud_status()["models"]["inkling-2-mini-colab"]
+        self.assertEqual(saved["session_id"], "sess-unconfirmed-77")
+        self.assertEqual(saved["phase"], "stop_failed")
 
     def test_reconcile_stale_pids_preserves_session_id_on_stop_failure(self) -> None:
         status = {
