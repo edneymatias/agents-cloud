@@ -177,6 +177,35 @@ class TestStopAndPidSafety(unittest.TestCase):
         self.assertEqual(saved["session_id"], "sess-unconfirmed-77")
         self.assertEqual(saved["phase"], "stop_failed")
 
+    def test_reserve_recipe_blocks_concurrent_start_and_stale_updates(self) -> None:
+        base = {
+            "recipe": "inkling-2-mini-colab",
+            "name": "Inkling 2 Mini",
+            "provider": "colab",
+            "unit": "activating",
+            "runner_pid": 4242,
+            "runner_pid_start": 7777,
+        }
+        status, res1 = cloud_ai._reserve_recipe("inkling-2-mini-colab", base)
+        self.assertEqual(status["models"]["inkling-2-mini-colab"]["reservation_id"], res1)
+
+        # A concurrent start while the first runner is alive must be rejected under status.lock.
+        with mock.patch.object(cloud_ai, "_pid_matches", return_value=True):
+            with self.assertRaises(cloud_ai._ReservationConflict):
+                cloud_ai._reserve_recipe("inkling-2-mini-colab", dict(base, runner_pid=4243))
+
+        # Stale updates using an old reservation_id must fail without overwriting the current record.
+        with self.assertRaises(cloud_ai._ReservationLostError):
+            cloud_ai._update_model_entry(
+                status,
+                "inkling-2-mini-colab",
+                {"session_id": "sess-stale"},
+                expected_reservation="wrong-reservation-id",
+            )
+        saved = cloud_ai.load_cloud_status()["models"]["inkling-2-mini-colab"]
+        self.assertEqual(saved["reservation_id"], res1)
+        self.assertIsNone(saved.get("session_id"))
+
     def test_reconcile_stale_pids_preserves_session_id_on_stop_failure(self) -> None:
         status = {
             "schema": 1,

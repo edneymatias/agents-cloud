@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import random
+import secrets
 import signal
 import socket
 import subprocess
@@ -27,6 +28,7 @@ from engine.state import (  # noqa: E402
     ensure_api_key,
     load_cloud_status,
     local_state_dir,
+    mutate_cloud_status,
     save_cloud_list,
     save_cloud_status,
     save_cloud_usage,
@@ -410,17 +412,77 @@ def cmd_usage(args: argparse.Namespace) -> int:
     return 0
 
 
+class _ReservationConflict(RuntimeError):
+    """Raised when a recipe already has an active reservation or unconfirmed session."""
+
+
+class _ReservationLostError(RuntimeError):
+    """Raised when a worker's reservation_id is no longer current in status.json."""
+
+
 def _update_model_entry(
     status: dict[str, Any],
     rid: str,
     patch: dict[str, Any],
     sync_bridge: bool = True,
+    *,
+    expected_reservation: str | None = None,
+    set_last: bool = False,
 ) -> dict[str, Any]:
-    models = status.setdefault("models", {})
-    current = dict(models.get(rid) or {})
-    current.update(patch)
-    models[rid] = current
-    return save_cloud_status(status, sync_bridge=sync_bridge)
+    def _apply(rec: dict[str, Any]) -> None:
+        models = rec.setdefault("models", {})
+        current = dict(models.get(rid) or {})
+        if expected_reservation is not None and current.get("reservation_id") != expected_reservation:
+            raise _ReservationLostError(f"Reservation for {rid} was superseded.")
+        current.update(patch)
+        models[rid] = current
+        if set_last:
+            rec["last"] = rid
+
+    updated, _ = mutate_cloud_status(_apply, sync_bridge=sync_bridge)
+    return updated
+
+
+def _reserve_recipe(rid: str, base_entry: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """Atomically check for active/unconfirmed work and reserve `rid` under status.lock."""
+    reservation_id = secrets.token_hex(12)
+
+    def _claim(rec: dict[str, Any]) -> None:
+        models = rec.setdefault("models", {})
+        existing = models.get(rid)
+        if isinstance(existing, dict):
+            prev_sid = existing.get("session_id")
+            if prev_sid:
+                raise _ReservationConflict(
+                    f"Previous session {prev_sid} has not been confirmed stopped; refusing to replace it."
+                )
+            if existing.get("unit") == "activating" and _pid_matches(
+                existing.get("runner_pid"), existing.get("runner_pid_start"), "runner", rid=rid
+            ):
+                raise _ReservationConflict(f"{rid} is already starting.")
+            if existing.get("unit") == "deactivating":
+                raise _ReservationConflict(f"{rid} is currently stopping.")
+        entry = dict(base_entry)
+        entry["reservation_id"] = reservation_id
+        models[rid] = entry
+
+    updated, _ = mutate_cloud_status(_claim, sync_bridge=True)
+    return updated, reservation_id
+
+
+def _record_unconfirmed_session(session_id: str, provider_id: str, rid: str, err: str) -> None:
+    """Persist an orphaned unconfirmed session handle separately so it is never lost."""
+    def _save(rec: dict[str, Any]) -> None:
+        bucket = rec.setdefault("unconfirmed_sessions", {})
+        bucket[session_id] = {
+            "session_id": session_id,
+            "provider": provider_id,
+            "recipe": rid,
+            "error": err,
+            "recorded_ms": int(time.time() * 1000),
+        }
+
+    mutate_cloud_status(_save, sync_bridge=False)
 
 
 def cmd_use(args: argparse.Namespace) -> int:
@@ -550,7 +612,11 @@ def cmd_use(args: argparse.Namespace) -> int:
             "ram_used_gib": measured.get("memory_gib", variant.get("peak_gpu_gib")),
         },
     }
-    status = _update_model_entry(status, rid, base_entry)
+    try:
+        status, reservation_id = _reserve_recipe(rid, base_entry)
+    except _ReservationConflict as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
     def on_progress(phase: str, frac: float | None, detail: str) -> None:
         nonlocal status
@@ -558,6 +624,7 @@ def cmd_use(args: argparse.Namespace) -> int:
             status,
             rid,
             {"unit": "activating", "phase": phase, "progress": frac, "phase_detail": detail},
+            expected_reservation=reservation_id,
         )
 
     def on_target_switch(cand: dict[str, Any], round_idx: int, idx: int) -> None:
@@ -579,6 +646,7 @@ def cmd_use(args: argparse.Namespace) -> int:
                 "cost_unit": str(cand.get("cost_unit", "CU/h")),
                 "phase_detail": detail,
             },
+            expected_reservation=reservation_id,
         )
 
     session = None
@@ -591,7 +659,12 @@ def cmd_use(args: argparse.Namespace) -> int:
             on_target_switch=on_target_switch,
             on_progress=on_progress,
         )
-        status = _update_model_entry(status, rid, {"session_id": session.session_id, "log_path": session.log_path})
+        status = _update_model_entry(
+            status,
+            rid,
+            {"session_id": session.session_id, "log_path": session.log_path},
+            expected_reservation=reservation_id,
+        )
 
         bootstrap_recipe = dict(recipe)
         bootstrap_recipe["_idle_stop_minutes"] = idle_mins
@@ -621,7 +694,6 @@ def cmd_use(args: argparse.Namespace) -> int:
             start_new_session=True,
         )
 
-        status["last"] = rid
         status = _update_model_entry(
             status,
             rid,
@@ -639,6 +711,8 @@ def cmd_use(args: argparse.Namespace) -> int:
                 "internal_port": internal_port,
                 "since_ms": int(time.time() * 1000),
             },
+            expected_reservation=reservation_id,
+            set_last=True,
         )
         _refresh_list(catalog, status)
         if kind in ("image", "video"):
@@ -690,13 +764,18 @@ def cmd_use(args: argparse.Namespace) -> int:
             "error": err,
             "runner_pid": None,
             "runner_pid_start": None,
+            "reservation_id": None if (session is None or session_cleared) else reservation_id,
             "since_ms": None,
         }
         # Only clear session_id when a newly allocated session was confirmed stopped;
         # never wipe any pre-existing unconfirmed session handle on failure.
         if session is not None and session_cleared:
             fail_patch["session_id"] = None
-        _update_model_entry(status, rid, fail_patch)
+        try:
+            _update_model_entry(status, rid, fail_patch, expected_reservation=reservation_id)
+        except _ReservationLostError:
+            if session is not None and not session_cleared:
+                _record_unconfirmed_session(session.session_id, provider_id, rid, err)
         _notify(
             f"{base_entry['name']} failed",
             err,
@@ -713,10 +792,24 @@ def cmd_use(args: argparse.Namespace) -> int:
 
 
 def _stop_one(rid: str, status: dict[str, Any]) -> tuple[bool, str]:
-    entry = (status.get("models") or {}).get(rid)
+    stop_token = secrets.token_hex(8)
+
+    def _begin_stop(rec: dict[str, Any]) -> dict[str, Any] | None:
+        models = rec.setdefault("models", {})
+        cur = models.get(rid)
+        if not isinstance(cur, dict):
+            return None
+        snapshot = dict(cur)
+        cur = dict(cur)
+        cur["unit"] = "deactivating"
+        cur["reservation_id"] = stop_token
+        cur["since_ms"] = int(time.time() * 1000)
+        models[rid] = cur
+        return snapshot
+
+    status, entry = mutate_cloud_status(_begin_stop, sync_bridge=True)
     if not isinstance(entry, dict):
         return True, ""
-    status = _update_model_entry(status, rid, {"unit": "deactivating", "since_ms": int(time.time() * 1000)})
 
     _terminate_worker(entry, "runner_pid", "runner", rid=rid)
     _terminate_worker(entry, "watchdog_pid", "watchdog", rid=rid)
@@ -748,9 +841,11 @@ def _stop_one(rid: str, status: dict[str, Any]) -> tuple[bool, str]:
                 "tunnel_pid_start": None,
                 "watchdog_pid": None,
                 "watchdog_pid_start": None,
+                "reservation_id": None,
                 "session_id": None,
                 "since_ms": None,
             },
+            expected_reservation=stop_token,
         )
         return True, ""
 
@@ -769,10 +864,44 @@ def _stop_one(rid: str, status: dict[str, Any]) -> tuple[bool, str]:
             "tunnel_pid_start": None,
             "watchdog_pid": None,
             "watchdog_pid_start": None,
+            "reservation_id": None,
             "since_ms": None,
         },
+        expected_reservation=stop_token,
     )
     return False, stop_err
+
+
+def _retry_unconfirmed_sessions(rid_filter: set[str] | None = None) -> bool:
+    """Retry stopping any orphaned unconfirmed sessions saved under status['unconfirmed_sessions']."""
+    cur = load_cloud_status()
+    bucket = dict(cur.get("unconfirmed_sessions") or {})
+    if not bucket:
+        return True
+    all_ok = True
+    cleared: list[str] = []
+    for sid, info in bucket.items():
+        if not isinstance(info, dict):
+            continue
+        if rid_filter is not None and info.get("recipe") not in rid_filter:
+            continue
+        pid = info.get("provider")
+        if not pid:
+            continue
+        try:
+            get_driver(str(pid)).stop(str(sid))
+            cleared.append(sid)
+        except Exception as exc:
+            all_ok = False
+            print(f"Error: Failed to confirm stop for orphaned session {sid}: {exc}", file=sys.stderr)
+    if cleared:
+        def _drop_cleared(rec: dict[str, Any]) -> None:
+            b = rec.get("unconfirmed_sessions")
+            if isinstance(b, dict):
+                for sid in cleared:
+                    b.pop(sid, None)
+        mutate_cloud_status(_drop_cleared, sync_bridge=False)
+    return all_ok
 
 
 def cmd_stop(args: argparse.Namespace) -> int:
@@ -790,6 +919,8 @@ def cmd_stop(args: argparse.Namespace) -> int:
         if not ok:
             failed = True
             print(f"Error: Failed to confirm stop for {rid}: {err}", file=sys.stderr)
+    if not _retry_unconfirmed_sessions(set(args.recipes) if args.recipes else None):
+        failed = True
     _refresh_list(catalog, load_cloud_status())
     return 1 if failed else 0
 
@@ -798,15 +929,26 @@ def cmd_remove(args: argparse.Namespace) -> int:
     catalog = load_catalog()
     status = load_cloud_status()
     ok, err = _stop_one(args.recipe, status)
-    if not ok:
+    if not ok or not _retry_unconfirmed_sessions({args.recipe}):
         print(f"Error: Cannot remove {args.recipe} while remote session termination is unconfirmed: {err}", file=sys.stderr)
         _refresh_list(catalog, load_cloud_status())
         return 1
-    status = load_cloud_status()
-    (status.get("models") or {}).pop(args.recipe, None)
-    if status.get("last") == args.recipe:
-        status["last"] = None
-    save_cloud_status(status)
+
+    def _remove_if_safe(rec: dict[str, Any]) -> bool:
+        models = rec.setdefault("models", {})
+        cur = models.get(args.recipe)
+        if isinstance(cur, dict) and (cur.get("session_id") or cur.get("unit") in ("activating", "deactivating")):
+            return False
+        models.pop(args.recipe, None)
+        if rec.get("last") == args.recipe:
+            rec["last"] = None
+        return True
+
+    status, removed = mutate_cloud_status(_remove_if_safe, sync_bridge=True)
+    if not removed:
+        print(f"Error: Cannot remove {args.recipe} while another start/stop is active.", file=sys.stderr)
+        _refresh_list(catalog, status)
+        return 1
     _refresh_list(catalog, status)
     return 0
 
