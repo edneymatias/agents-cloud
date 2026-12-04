@@ -566,13 +566,6 @@ Panel {
                         shortfall: memoryShort(line.localModel.target, line.localModel.memory_gib, model) })
     }
     lines.filter(function(line) { return line.localModel.host !== "" }).forEach(function(line) { offerLine(offers, line) })
-    var network = localModelsService ? localModelsService.networkModels || {} : {}
-    for (var nid in network) {
-      var shared = network[nid]
-      if (shared.paired === true || String(shared.offline || "") !== "" || shared.kind !== "text" || shared.unit !== "active") continue
-      offers.push({ target: nid, name: shared.name || shared.recipe, vendor: shared.vendor || "local", host: shared.host,
-                    facts: { decode_tok_s: shared.decode_tok_s, context: shared.ctx }, pair: shared })
-    }
     var localOffers = []
     lines.filter(function(line) { return line.localModel.host === "" }).forEach(function(line) { offerLine(localOffers, line) })
     var recipes = (localModelsService ? localModelsService.localRecipes || [] : []).filter(function(recipe) {
@@ -668,16 +661,7 @@ Panel {
   }
 
   // How the pairing is going: under way, or why it failed.
-  readonly property var pairingStatus: {
-    if (pairingLocal === "" || !localModelsService) return null
-    var host = pairingLocal.split("/")[0]
-    if (localModelsService.pairingId === pairingLocal)
-      return { text: Commons.I18n.t("localModels.networkPairing").arg(host), failed: false }
-    var failure = localModelsService.pairFailures[pairingLocal]
-    if (failure)
-      return { text: failure.message || Commons.I18n.t("localModels.networkPairFailed").arg(host), failed: true }
-    return null
-  }
+  readonly property var pairingStatus: null
 
   function localSettingUp(model) {
     return !!model && (model.panelSetup === true || model.unit === "installing")
@@ -891,15 +875,6 @@ Panel {
     if (offer.link) {
       root.close()
       Util.execArgv(["omarchy-launch-floating-terminal-with-presentation", "omarchy-models link setup"])
-      return
-    }
-    // A tailnet model not paired yet is paired with in the background, its
-    // row saying how that goes; once paired, it has its line in the panel.
-    if (offer.pair) {
-      if (localModelsService.pairingId !== "") return
-      usage.addLocalModel(offer.target)
-      pairingLocal = offer.target
-      localModelsService.pair(offer.pair)
       return
     }
     // A setup or start underway from here goes on; one that failed, or
