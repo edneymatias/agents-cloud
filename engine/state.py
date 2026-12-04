@@ -10,7 +10,7 @@ import shlex
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 def _state_root() -> Path:
@@ -91,7 +91,7 @@ def load_cloud_status() -> dict[str, Any]:
 def save_cloud_status(record: dict[str, Any], sync_bridge: bool = True) -> dict[str, Any]:
     sdir = cloud_state_dir()
     sdir.mkdir(parents=True, exist_ok=True)
-    with (sdir / "status.lock").open("w", encoding="utf-8") as lock:
+    with (sdir / "status.lock").open("a+", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         record["updated_ms"] = int(time.time() * 1000)
         write_atomic(sdir / "status.json", json.dumps(record, indent=2) + "\n")
@@ -100,6 +100,26 @@ def save_cloud_status(record: dict[str, Any], sync_bridge: bool = True) -> dict[
         sync_agent_local_bridge(record)
         sync_pi_cloud_extension(record)
     return record
+
+
+def mutate_cloud_status(
+    mutator: Callable[[dict[str, Any]], Any],
+    sync_bridge: bool = True,
+) -> tuple[dict[str, Any], Any]:
+    """Run an atomic read-modify-write on status.json under an exclusive flock."""
+    sdir = cloud_state_dir()
+    sdir.mkdir(parents=True, exist_ok=True)
+    with (sdir / "status.lock").open("a+", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        record = load_cloud_status()
+        result = mutator(record)
+        record["updated_ms"] = int(time.time() * 1000)
+        write_atomic(sdir / "status.json", json.dumps(record, indent=2) + "\n")
+
+    if sync_bridge:
+        sync_agent_local_bridge(record)
+        sync_pi_cloud_extension(record)
+    return record, result
 
 
 def save_cloud_list(entries: list[dict[str, Any]]) -> None:
