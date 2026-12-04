@@ -102,6 +102,10 @@ def save_cloud_status(record: dict[str, Any], sync_bridge: bool = True) -> dict[
     return record
 
 
+class NoOpMutation(Exception):
+    """Raised inside a mutate_cloud_status callback when no write should be committed."""
+
+
 def mutate_cloud_status(
     mutator: Callable[[dict[str, Any]], Any],
     sync_bridge: bool = True,
@@ -112,7 +116,10 @@ def mutate_cloud_status(
     with (sdir / "status.lock").open("a+", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         record = load_cloud_status()
-        result = mutator(record)
+        try:
+            result = mutator(record)
+        except NoOpMutation:
+            return record, None
         record["updated_ms"] = int(time.time() * 1000)
         write_atomic(sdir / "status.json", json.dumps(record, indent=2) + "\n")
 
