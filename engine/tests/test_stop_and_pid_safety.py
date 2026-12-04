@@ -13,6 +13,7 @@ from unittest import mock
 from engine import cloud_ai
 from engine.providers.base import DriverError
 from engine.providers.colab import ColabDriver
+from engine.state import save_cloud_status
 
 
 class TestStopAndPidSafety(unittest.TestCase):
@@ -63,7 +64,7 @@ class TestStopAndPidSafety(unittest.TestCase):
             "providers": {},
             "last": "inkling-2-mini-colab",
         }
-        cloud_ai.save_cloud_status(status, sync_bridge=False)
+        save_cloud_status(status, sync_bridge=False)
 
         fake_drv = mock.Mock()
         fake_drv.stop.side_effect = DriverError("503 service unavailable")
@@ -92,7 +93,7 @@ class TestStopAndPidSafety(unittest.TestCase):
             "providers": {},
             "last": "inkling-2-mini-colab",
         }
-        cloud_ai.save_cloud_status(status, sync_bridge=False)
+        save_cloud_status(status, sync_bridge=False)
 
         fake_drv = mock.Mock()
         fake_drv.stop.side_effect = DriverError("offline")
@@ -154,7 +155,7 @@ class TestStopAndPidSafety(unittest.TestCase):
             "providers": {},
             "last": "inkling-2-mini-colab",
         }
-        cloud_ai.save_cloud_status(status, sync_bridge=False)
+        save_cloud_status(status, sync_bridge=False)
 
         fake_drv = mock.Mock()
         fake_drv.stop.side_effect = DriverError("still unreachable")
@@ -225,7 +226,7 @@ class TestStopAndPidSafety(unittest.TestCase):
             "providers": {},
             "last": None,
         }
-        cloud_ai.save_cloud_status(status, sync_bridge=False)
+        save_cloud_status(status, sync_bridge=False)
 
         with mock.patch.object(cloud_ai, "_pid_matches", return_value=True):
             with mock.patch("os.kill") as m_kill:
@@ -305,12 +306,111 @@ class TestStopAndPidSafety(unittest.TestCase):
             "providers": {},
             "last": None,
         }
+        save_cloud_status(status, sync_bridge=False)
         with mock.patch.object(cloud_ai, "_pid_matches", return_value=False):
-            updated = cloud_ai._reconcile_stale_pids(status)
+            updated = cloud_ai._reconcile_stale_pids()
 
         entry = updated["models"]["inkling-2-mini-colab"]
         self.assertEqual(entry["unit"], "failed")
         self.assertEqual(entry["phase"], "stop_failed")
+
+    def test_reconcile_merges_without_erasing_concurrent_reservation_or_changed_entry(self) -> None:
+        initial = {
+            "schema": 1,
+            "models": {
+                "ace-step-1.5-turbo-colab": {
+                    "recipe": "ace-step-1.5-turbo-colab",
+                    "name": "ACE-Step",
+                    "provider": "colab",
+                    "unit": "active",
+                    "watchdog_pid": 888888,
+                    "watchdog_pid_start": 1001,
+                    "session_id": "sess-dead-ace",
+                    "reservation_id": "res-ace-old",
+                }
+            },
+            "providers": {},
+            "last": None,
+        }
+        save_cloud_status(initial, sync_bridge=False)
+
+        fake_drv = mock.Mock()
+
+        def stop_side_effect(sid: str) -> None:
+            # While provider cleanup runs for ACE-Step, a concurrent start reserves Inkling!
+            cloud_ai._reserve_recipe(
+                "inkling-2-mini-colab",
+                {
+                    "recipe": "inkling-2-mini-colab",
+                    "name": "Inkling 2 Mini",
+                    "provider": "colab",
+                    "unit": "activating",
+                    "runner_pid": 424242,
+                    "runner_pid_start": 2002,
+                    "session_id": "sess-live-inkling",
+                },
+            )
+
+        fake_drv.stop.side_effect = stop_side_effect
+        with mock.patch.object(cloud_ai, "_pid_matches", return_value=False):
+            with mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv):
+                with mock.patch.object(cloud_ai, "_notify"):
+                    final = cloud_ai._reconcile_stale_pids()
+
+        self.assertEqual(final["models"]["ace-step-1.5-turbo-colab"]["unit"], "inactive")
+        self.assertIsNone(final["models"]["ace-step-1.5-turbo-colab"]["session_id"])
+        # Concurrent reservation on unrelated recipe MUST be preserved!
+        self.assertIn("inkling-2-mini-colab", final["models"])
+        self.assertEqual(final["models"]["inkling-2-mini-colab"]["session_id"], "sess-live-inkling")
+        self.assertEqual(final["models"]["inkling-2-mini-colab"]["unit"], "activating")
+
+    def test_reconcile_skips_commit_when_same_recipe_mutated_during_cleanup(self) -> None:
+        initial = {
+            "schema": 1,
+            "models": {
+                "inkling-2-mini-colab": {
+                    "recipe": "inkling-2-mini-colab",
+                    "name": "Inkling 2 Mini",
+                    "provider": "colab",
+                    "unit": "active",
+                    "watchdog_pid": 888888,
+                    "watchdog_pid_start": 1001,
+                    "session_id": "sess-old",
+                    "reservation_id": "res-old",
+                }
+            },
+            "providers": {},
+            "last": None,
+        }
+        save_cloud_status(initial, sync_bridge=False)
+
+        fake_drv = mock.Mock()
+
+        def stop_side_effect(_sid: str) -> None:
+            # While provider cleanup runs, the same recipe gets a brand-new reservation + session.
+            def _replace(rec):
+                rec["models"]["inkling-2-mini-colab"].update(
+                    {
+                        "unit": "activating",
+                        "reservation_id": "res-brand-new",
+                        "session_id": "sess-brand-new",
+                        "runner_pid": 77777,
+                        "runner_pid_start": 55555,
+                    }
+                )
+
+            cloud_ai.mutate_cloud_status(_replace, sync_bridge=False)
+
+        fake_drv.stop.side_effect = stop_side_effect
+        with mock.patch.object(cloud_ai, "_pid_matches", return_value=False):
+            with mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv):
+                with mock.patch.object(cloud_ai, "_notify"):
+                    final = cloud_ai._reconcile_stale_pids()
+
+        entry = final["models"]["inkling-2-mini-colab"]
+        self.assertEqual(entry["reservation_id"], "res-brand-new")
+        self.assertEqual(entry["session_id"], "sess-brand-new")
+        self.assertEqual(entry["unit"], "activating")
 
     def test_reconcile_stale_pids_preserves_session_id_on_stop_failure(self) -> None:
         status = {
@@ -329,11 +429,12 @@ class TestStopAndPidSafety(unittest.TestCase):
             "providers": {},
             "last": "inkling-2-mini-colab",
         }
+        save_cloud_status(status, sync_bridge=False)
         fake_drv = mock.Mock()
         fake_drv.stop.side_effect = DriverError("auth expired")
         with mock.patch.object(cloud_ai, "_pid_matches", return_value=False):
             with mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv):
-                updated = cloud_ai._reconcile_stale_pids(status)
+                updated = cloud_ai._reconcile_stale_pids()
 
         entry = updated["models"]["inkling-2-mini-colab"]
         self.assertEqual(entry["session_id"], "sess-orphan-9")

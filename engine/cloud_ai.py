@@ -24,13 +24,13 @@ if str(ENGINE_DIR.parent) not in sys.path:
 from engine.catalog import CloudCatalog, load_catalog  # noqa: E402
 from engine.providers import DRIVERS, DriverError, get_driver  # noqa: E402
 from engine.state import (  # noqa: E402
+    NoOpMutation,
     cloud_state_dir,
     ensure_api_key,
     load_cloud_status,
     local_state_dir,
     mutate_cloud_status,
     save_cloud_list,
-    save_cloud_status,
     save_cloud_usage,
     sync_agent_local_bridge,
     write_opencode_overlay,
@@ -304,10 +304,16 @@ def _terminate_worker(entry: dict[str, Any], pid_key: str, role: str, rid: str |
         pass
 
 
-def _reconcile_stale_pids(status: dict[str, Any]) -> dict[str, Any]:
-    """Reset models stuck in activating/deactivating/active when their local worker died (e.g. after reboot)."""
-    changed = False
-    for rid, m in (status.get("models") or {}).items():
+def _reconcile_stale_pids(_status: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Reconcile dead local workers per-recipe under status.lock without overwriting unrelated entries.
+
+    Reads fresh state, runs slow provider cleanup outside the lock, then merges each recipe's
+    reconciliation into freshly locked status.json ONLY if the affected worker, reservation,
+    cancellation flag, and session ID still match what was observed.
+    """
+    snapshot = load_cloud_status()
+    candidates: list[tuple[str, dict[str, Any], bool]] = []
+    for rid, m in (snapshot.get("models") or {}).items():
         if not isinstance(m, dict):
             continue
         unit = m.get("unit")
@@ -318,53 +324,112 @@ def _reconcile_stale_pids(status: dict[str, Any]) -> dict[str, Any]:
             m.get("watchdog_pid"), m.get("watchdog_pid_start"), "watchdog", rid=rid
         )
         if dead_activating or dead_active:
-            sid = m.get("session_id")
-            pid = m.get("provider")
-            stop_ok = True
-            stop_err = ""
-            if sid and pid:
-                try:
-                    get_driver(str(pid)).stop(str(sid))
-                    _notify(
-                        f"{m.get('name', rid)} cleaned up",
-                        f"Stopped orphaned {str(pid).upper()} session after restart.",
-                    )
-                except Exception as exc:
-                    stop_ok = False
-                    stop_err = str(exc) or "Remote stop failed"
-            elif dead_activating and m.get("cancel_requested"):
+            candidates.append((rid, dict(m), dead_activating))
+
+    for rid, observed, dead_activating in candidates:
+        expected_unit = observed.get("unit")
+        expected_sid = observed.get("session_id")
+        expected_res = observed.get("reservation_id")
+        expected_runner = (observed.get("runner_pid"), observed.get("runner_pid_start"))
+        expected_watchdog = (observed.get("watchdog_pid"), observed.get("watchdog_pid_start"))
+        expected_cancel = bool(observed.get("cancel_requested"))
+        pid = observed.get("provider")
+
+        stop_ok = True
+        stop_err = ""
+        if expected_sid and pid:
+            try:
+                get_driver(str(pid)).stop(str(expected_sid))
+                _notify(
+                    f"{observed.get('name', rid)} cleaned up",
+                    f"Stopped orphaned {str(pid).upper()} session after restart.",
+                )
+            except Exception as exc:
                 stop_ok = False
-                stop_err = "Allocation worker exited before confirming cancellation; check provider sessions"
-            m["progress"] = None
-            m["runner_pid"] = None
-            m["runner_pid_start"] = None
-            m["watchdog_pid"] = None
-            m["watchdog_pid_start"] = None
-            m["tunnel_pid"] = None
-            m["tunnel_pid_start"] = None
-            m["since_ms"] = None
-            m["cancel_requested"] = False
+                stop_err = str(exc) or "Remote stop failed"
+        elif dead_activating and expected_cancel:
+            stop_ok = False
+            stop_err = "Allocation worker exited before confirming cancellation; check provider sessions"
+
+        def _commit_one(rec: dict[str, Any]) -> None:
+            models = rec.setdefault("models", {})
+            cur = models.get(rid)
+            if not isinstance(cur, dict):
+                if expected_sid and not stop_ok and pid:
+                    bucket = rec.setdefault("unconfirmed_sessions", {})
+                    bucket[str(expected_sid)] = {
+                        "session_id": str(expected_sid),
+                        "provider": str(pid),
+                        "recipe": rid,
+                        "error": stop_err,
+                        "recorded_ms": int(time.time() * 1000),
+                    }
+                    return
+                raise NoOpMutation()
+
+            same_identity = (
+                cur.get("unit") == expected_unit
+                and cur.get("session_id") == expected_sid
+                and cur.get("reservation_id") == expected_res
+                and (cur.get("runner_pid"), cur.get("runner_pid_start")) == expected_runner
+                and (cur.get("watchdog_pid"), cur.get("watchdog_pid_start")) == expected_watchdog
+                and bool(cur.get("cancel_requested")) == expected_cancel
+            )
+            still_dead = (
+                (
+                    dead_activating
+                    and cur.get("runner_pid") is not None
+                    and not _pid_matches(cur.get("runner_pid"), cur.get("runner_pid_start"), "runner", rid=rid)
+                )
+                or (
+                    not dead_activating
+                    and not _pid_matches(cur.get("watchdog_pid"), cur.get("watchdog_pid_start"), "watchdog", rid=rid)
+                )
+            )
+            if not (same_identity and still_dead):
+                if expected_sid and not stop_ok and pid and cur.get("session_id") != expected_sid:
+                    bucket = rec.setdefault("unconfirmed_sessions", {})
+                    bucket[str(expected_sid)] = {
+                        "session_id": str(expected_sid),
+                        "provider": str(pid),
+                        "recipe": rid,
+                        "error": stop_err,
+                        "recorded_ms": int(time.time() * 1000),
+                    }
+                    return
+                raise NoOpMutation()
+
+            updated = dict(cur)
+            updated["progress"] = None
+            updated["runner_pid"] = None
+            updated["runner_pid_start"] = None
+            updated["watchdog_pid"] = None
+            updated["watchdog_pid_start"] = None
+            updated["tunnel_pid"] = None
+            updated["tunnel_pid_start"] = None
+            updated["since_ms"] = None
+            updated["cancel_requested"] = False
+            updated["reservation_id"] = None
             if stop_ok:
-                m["unit"] = "inactive"
-                m["phase"] = "stopped"
-                m["session_id"] = None
-                m["reservation_id"] = None
-                m["error"] = ""
+                updated["unit"] = "inactive"
+                updated["phase"] = "stopped"
+                updated["session_id"] = None
+                updated["error"] = ""
             else:
-                m["unit"] = "failed"
-                m["phase"] = "stop_failed"
-                m["reservation_id"] = None
-                m["error"] = f"Stop unconfirmed: {stop_err}"
-            changed = True
-    if changed:
-        save_cloud_status(status)
-    return status
+                updated["unit"] = "failed"
+                updated["phase"] = "stop_failed"
+                updated["error"] = f"Stop unconfirmed: {stop_err}"
+            models[rid] = updated
+
+        mutate_cloud_status(_commit_one, sync_bridge=True)
+
+    return load_cloud_status()
 
 
-def _refresh_list(catalog: CloudCatalog, status: dict[str, Any]) -> list[dict[str, Any]]:
-    status = _reconcile_stale_pids(status)
+def _refresh_list(catalog: CloudCatalog, _status: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    fresh = _reconcile_stale_pids()
     auth_map, eligible_map = _probe_providers()
-    entries = catalog.list_entries(auth_map, status.get("models") or {}, eligible_by_provider=eligible_map)
+    entries = catalog.list_entries(auth_map, fresh.get("models") or {}, eligible_by_provider=eligible_map)
     save_cloud_list(entries)
     return entries
 
