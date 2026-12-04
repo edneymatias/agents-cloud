@@ -639,8 +639,9 @@ while true; do
   else
     ABSENT=$((ABSENT + 30))
     if [ "$ABSENT" -ge "$LIMIT" ]; then
-      python3 -c 'import sys, urllib.request; urllib.request.urlopen(urllib.request.Request(f"http://{sys.argv[1]}/unassign", method="POST"), timeout=10)' "$TBE_ADDR" >/dev/null 2>&1 || true
-      exit 0
+      if python3 -c 'import sys, urllib.request; resp = urllib.request.urlopen(urllib.request.Request(f"http://{sys.argv[1]}/unassign", method="POST"), timeout=10); sys.exit(0 if 200 <= resp.status < 300 else 1)' "$TBE_ADDR" >/dev/null 2>&1; then
+        exit 0
+      fi
     fi
   fi
 done
@@ -804,10 +805,17 @@ nohup /content/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SECON
         return "inactive"
 
     def stop(self, session_id: str) -> None:
-        ok, _ = self.is_available()
+        ok, reason = self.is_available()
         if not ok:
+            raise DriverError(reason or "google-colab-cli is not available to stop the remote session.")
+        proc = self._run(["stop", "-s", session_id], timeout=60)
+        if proc.returncode == 0:
             return
-        self._run(["stop", "-s", session_id], timeout=60)
+        combined = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
+        if any(tok in combined for tok in ("not found", "does not exist", "no such session", "already stopped", "404")):
+            return
+        detail = summarize_colab_error(proc.stderr or proc.stdout or "", "")
+        raise DriverError(detail or f"Failed to stop Colab session {session_id} (exit {proc.returncode})")
 
     def kill_pid(self, pid: int | None) -> None:
         if not pid:

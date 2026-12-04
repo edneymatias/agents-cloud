@@ -186,6 +186,70 @@ def _pid_alive(pid: Any) -> bool:
         return False
 
 
+def _proc_starttime(pid: Any) -> int | None:
+    """Return Linux /proc/<pid>/stat field 22 (starttime in clock ticks) to guard against PID reuse."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rparen = stat_text.rfind(")")
+        if rparen < 0:
+            return None
+        fields = stat_text[rparen + 2 :].split()
+        # Field 3 is index 0 after ')'; field 22 (starttime) is index 19.
+        if len(fields) > 19:
+            return int(fields[19])
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _proc_cmdline(pid: int) -> list[str]:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return []
+    return [part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part]
+
+
+def _pid_matches(pid: Any, expected_start: Any = None, expected_role: str | None = None) -> bool:
+    """Verify pid is alive and still refers to our worker (not an unrelated reused PID)."""
+    if not _pid_alive(pid):
+        return False
+    if isinstance(expected_start, int):
+        actual_start = _proc_starttime(pid)
+        if actual_start is None or actual_start != expected_start:
+            return False
+    if expected_role:
+        cmdline = _proc_cmdline(pid)
+        if not cmdline:
+            return False
+        joined = " ".join(cmdline)
+        if expected_role == "runner":
+            if "cloud_ai.py" not in joined:
+                return False
+        elif expected_role == "watchdog":
+            if "cloud_ai.py" not in joined or "_watchdog" not in cmdline:
+                return False
+        elif expected_role == "tunnel":
+            exe = Path(cmdline[0]).name.lower()
+            if exe not in ("ssh", "colab") and "colab" not in joined and "ssh" not in joined:
+                return False
+    return True
+
+
+def _terminate_worker(entry: dict[str, Any], pid_key: str, role: str) -> None:
+    pid = entry.get(pid_key)
+    if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+        return
+    if not _pid_matches(pid, entry.get(f"{pid_key}_start"), role):
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+
+
 def _reconcile_stale_pids(status: dict[str, Any]) -> dict[str, Any]:
     """Reset models stuck in activating/active when their local runner/watchdog died (e.g. after reboot)."""
     changed = False
@@ -193,11 +257,17 @@ def _reconcile_stale_pids(status: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(m, dict):
             continue
         unit = m.get("unit")
-        dead_activating = unit == "activating" and not _pid_alive(m.get("runner_pid"))
-        dead_active = unit == "active" and not _pid_alive(m.get("watchdog_pid"))
+        dead_activating = unit == "activating" and not _pid_matches(
+            m.get("runner_pid"), m.get("runner_pid_start"), "runner"
+        )
+        dead_active = unit == "active" and not _pid_matches(
+            m.get("watchdog_pid"), m.get("watchdog_pid_start"), "watchdog"
+        )
         if dead_activating or dead_active:
             sid = m.get("session_id")
             pid = m.get("provider")
+            stop_ok = True
+            stop_err = ""
             if sid and pid:
                 try:
                     get_driver(str(pid)).stop(str(sid))
@@ -205,16 +275,26 @@ def _reconcile_stale_pids(status: dict[str, Any]) -> dict[str, Any]:
                         f"{m.get('name', rid)} cleaned up",
                         f"Stopped orphaned {str(pid).upper()} session after restart.",
                     )
-                except Exception:
-                    pass
-            m["unit"] = "inactive"
-            m["phase"] = "stopped"
+                except Exception as exc:
+                    stop_ok = False
+                    stop_err = str(exc) or "Remote stop failed"
             m["progress"] = None
             m["runner_pid"] = None
+            m["runner_pid_start"] = None
             m["watchdog_pid"] = None
+            m["watchdog_pid_start"] = None
             m["tunnel_pid"] = None
-            m["session_id"] = None
+            m["tunnel_pid_start"] = None
             m["since_ms"] = None
+            if stop_ok:
+                m["unit"] = "inactive"
+                m["phase"] = "stopped"
+                m["session_id"] = None
+                m["error"] = ""
+            else:
+                m["unit"] = "failed"
+                m["phase"] = "stop_failed"
+                m["error"] = f"Stop unconfirmed: {stop_err}"
             changed = True
     if changed:
         save_cloud_status(status)
@@ -398,6 +478,7 @@ def cmd_use(args: argparse.Namespace) -> int:
         "progress": 0.05,
         "error": "",
         "runner_pid": os.getpid(),
+        "runner_pid_start": _proc_starttime(os.getpid()),
         "log_path": str(cloud_state_dir() / "logs" / f"{rid}.log"),
         "since_ms": now_ms,
         "expected_load_seconds": int(target.get("cold_start_s", 600)),
@@ -488,8 +569,12 @@ def cmd_use(args: argparse.Namespace) -> int:
                 "phase": "ready",
                 "progress": 1.0,
                 "error": "",
+                "runner_pid": None,
+                "runner_pid_start": None,
                 "tunnel_pid": tunnel.pid,
+                "tunnel_pid_start": _proc_starttime(tunnel.pid),
                 "watchdog_pid": wd_proc.pid,
+                "watchdog_pid_start": _proc_starttime(wd_proc.pid),
                 "internal_port": internal_port,
                 "since_ms": int(time.time() * 1000),
             },
@@ -518,16 +603,24 @@ def cmd_use(args: argparse.Namespace) -> int:
         err = " ".join(str(exc).split())
         if len(err) > 100:
             err = err[:97] + "..."
+        session_cleared = True
         if session:
             try:
                 driver.stop(session.session_id)
-            except Exception:
-                pass
-        _update_model_entry(
-            status,
-            rid,
-            {"unit": "failed", "phase": "failed", "error": err, "since_ms": None},
-        )
+            except Exception as stop_exc:
+                session_cleared = False
+                err = f"{err} (remote stop unconfirmed: {stop_exc})"
+        fail_patch: dict[str, Any] = {
+            "unit": "failed",
+            "phase": "failed" if session_cleared else "stop_failed",
+            "error": err,
+            "runner_pid": None,
+            "runner_pid_start": None,
+            "since_ms": None,
+        }
+        if session_cleared:
+            fail_patch["session_id"] = None
+        _update_model_entry(status, rid, fail_patch)
         _notify(
             f"{base_entry['name']} failed",
             err,
@@ -543,42 +636,67 @@ def cmd_use(args: argparse.Namespace) -> int:
         return 1
 
 
-def _stop_one(rid: str, status: dict[str, Any]) -> None:
+def _stop_one(rid: str, status: dict[str, Any]) -> tuple[bool, str]:
     entry = (status.get("models") or {}).get(rid)
     if not isinstance(entry, dict):
-        return
+        return True, ""
     status = _update_model_entry(status, rid, {"unit": "deactivating", "since_ms": int(time.time() * 1000)})
 
-    for pid_key in ("runner_pid", "watchdog_pid", "tunnel_pid"):
-        pid = entry.get(pid_key)
-        if isinstance(pid, int) and pid > 0 and pid != os.getpid():
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
+    _terminate_worker(entry, "runner_pid", "runner")
+    _terminate_worker(entry, "watchdog_pid", "watchdog")
+    _terminate_worker(entry, "tunnel_pid", "tunnel")
 
     session_id = entry.get("session_id")
     provider_id = entry.get("provider")
+    stop_ok = True
+    stop_err = ""
     if session_id and provider_id:
         try:
             get_driver(str(provider_id)).stop(str(session_id))
-        except Exception:
-            pass
+        except Exception as exc:
+            stop_ok = False
+            stop_err = str(exc) or "Remote stop failed"
 
+    if stop_ok:
+        _update_model_entry(
+            status,
+            rid,
+            {
+                "unit": "inactive",
+                "phase": "stopped",
+                "progress": None,
+                "error": "",
+                "runner_pid": None,
+                "runner_pid_start": None,
+                "tunnel_pid": None,
+                "tunnel_pid_start": None,
+                "watchdog_pid": None,
+                "watchdog_pid_start": None,
+                "session_id": None,
+                "since_ms": None,
+            },
+        )
+        return True, ""
+
+    # Preserve session_id and surface the failure so the user can retry stopping a billable session.
     _update_model_entry(
         status,
         rid,
         {
-            "unit": "inactive",
-            "phase": "stopped",
+            "unit": "failed",
+            "phase": "stop_failed",
             "progress": None,
+            "error": f"Stop unconfirmed: {stop_err}",
             "runner_pid": None,
+            "runner_pid_start": None,
             "tunnel_pid": None,
+            "tunnel_pid_start": None,
             "watchdog_pid": None,
-            "session_id": None,
+            "watchdog_pid_start": None,
             "since_ms": None,
         },
     )
+    return False, stop_err
 
 
 def cmd_stop(args: argparse.Namespace) -> int:
@@ -587,18 +705,27 @@ def cmd_stop(args: argparse.Namespace) -> int:
     targets = args.recipes or [
         rid
         for rid, m in (status.get("models") or {}).items()
-        if isinstance(m, dict) and m.get("unit") in ("active", "activating")
+        if isinstance(m, dict)
+        and (m.get("unit") in ("active", "activating") or (m.get("unit") == "failed" and m.get("session_id")))
     ]
+    failed = False
     for rid in targets:
-        _stop_one(rid, status)
+        ok, err = _stop_one(rid, load_cloud_status())
+        if not ok:
+            failed = True
+            print(f"Error: Failed to confirm stop for {rid}: {err}", file=sys.stderr)
     _refresh_list(catalog, load_cloud_status())
-    return 0
+    return 1 if failed else 0
 
 
 def cmd_remove(args: argparse.Namespace) -> int:
     catalog = load_catalog()
     status = load_cloud_status()
-    _stop_one(args.recipe, status)
+    ok, err = _stop_one(args.recipe, status)
+    if not ok:
+        print(f"Error: Cannot remove {args.recipe} while remote session termination is unconfirmed: {err}", file=sys.stderr)
+        _refresh_list(catalog, load_cloud_status())
+        return 1
     status = load_cloud_status()
     (status.get("models") or {}).pop(args.recipe, None)
     if status.get("last") == args.recipe:
@@ -718,12 +845,21 @@ def cmd_watchdog(args: argparse.Namespace) -> int:
         )
 
     def handle_idle() -> None:
-        _notify(
-            f"{name} stopped (idle)",
-            "Cloud GPU was shut down automatically after inactivity.",
-            image=provider_icon,
-        )
-        _stop_one(args.recipe, load_cloud_status())
+        ok, err = _stop_one(args.recipe, load_cloud_status())
+        if ok:
+            _notify(
+                f"{name} stopped (idle)",
+                "Cloud GPU was shut down automatically after inactivity.",
+                image=provider_icon,
+            )
+        else:
+            _notify(
+                f"{name} idle stop failed",
+                f"Remote GPU may still be billing ({err}). Click Stop to retry.",
+                urgency="critical",
+                glyph="󰀪",
+                image=provider_icon,
+            )
 
     proxy = IdleWatchdogProxy(
         listen_port=args.listen_port,
