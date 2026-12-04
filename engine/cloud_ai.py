@@ -275,6 +275,11 @@ def _pid_matches(
                 return False
             if rid and rid not in cmdline:
                 return False
+        elif expected_role == "stopper":
+            if "cloud_ai.py" not in joined or not any(
+                tok in cmdline for tok in ("stop", "remove", "use", "start", "_watchdog")
+            ):
+                return False
         elif expected_role == "tunnel":
             # Require our exact tunnel fingerprint (session id, dedicated SSH key path, or bound port).
             has_session = bool(session_id) and str(session_id) in joined
@@ -312,7 +317,7 @@ def _reconcile_stale_pids(_status: dict[str, Any] | None = None) -> dict[str, An
     cancellation flag, and session ID still match what was observed.
     """
     snapshot = load_cloud_status()
-    candidates: list[tuple[str, dict[str, Any], bool]] = []
+    candidates: list[tuple[str, dict[str, Any], str]] = []
     for rid, m in (snapshot.get("models") or {}).items():
         if not isinstance(m, dict):
             continue
@@ -320,17 +325,27 @@ def _reconcile_stale_pids(_status: dict[str, Any] | None = None) -> dict[str, An
         dead_activating = unit in ("activating", "deactivating") and m.get("runner_pid") is not None and not _pid_matches(
             m.get("runner_pid"), m.get("runner_pid_start"), "runner", rid=rid
         )
+        dead_deactivating = (
+            unit == "deactivating"
+            and m.get("runner_pid") is None
+            and not _pid_matches(m.get("stopper_pid"), m.get("stopper_pid_start"), "stopper", rid=rid)
+        )
         dead_active = unit == "active" and not _pid_matches(
             m.get("watchdog_pid"), m.get("watchdog_pid_start"), "watchdog", rid=rid
         )
-        if dead_activating or dead_active:
-            candidates.append((rid, dict(m), dead_activating))
+        if dead_activating:
+            candidates.append((rid, dict(m), "activating"))
+        elif dead_deactivating:
+            candidates.append((rid, dict(m), "deactivating"))
+        elif dead_active:
+            candidates.append((rid, dict(m), "active"))
 
-    for rid, observed, dead_activating in candidates:
+    for rid, observed, kind_dead in candidates:
         expected_unit = observed.get("unit")
         expected_sid = observed.get("session_id")
         expected_res = observed.get("reservation_id")
         expected_runner = (observed.get("runner_pid"), observed.get("runner_pid_start"))
+        expected_stopper = (observed.get("stopper_pid"), observed.get("stopper_pid_start"))
         expected_watchdog = (observed.get("watchdog_pid"), observed.get("watchdog_pid_start"))
         expected_cancel = bool(observed.get("cancel_requested"))
         pid = observed.get("provider")
@@ -347,7 +362,7 @@ def _reconcile_stale_pids(_status: dict[str, Any] | None = None) -> dict[str, An
             except Exception as exc:
                 stop_ok = False
                 stop_err = str(exc) or "Remote stop failed"
-        elif dead_activating and expected_cancel:
+        elif kind_dead == "activating" and expected_cancel:
             stop_ok = False
             stop_err = "Allocation worker exited before confirming cancellation; check provider sessions"
 
@@ -372,17 +387,23 @@ def _reconcile_stale_pids(_status: dict[str, Any] | None = None) -> dict[str, An
                 and cur.get("session_id") == expected_sid
                 and cur.get("reservation_id") == expected_res
                 and (cur.get("runner_pid"), cur.get("runner_pid_start")) == expected_runner
+                and (cur.get("stopper_pid"), cur.get("stopper_pid_start")) == expected_stopper
                 and (cur.get("watchdog_pid"), cur.get("watchdog_pid_start")) == expected_watchdog
                 and bool(cur.get("cancel_requested")) == expected_cancel
             )
             still_dead = (
                 (
-                    dead_activating
+                    kind_dead == "activating"
                     and cur.get("runner_pid") is not None
                     and not _pid_matches(cur.get("runner_pid"), cur.get("runner_pid_start"), "runner", rid=rid)
                 )
                 or (
-                    not dead_activating
+                    kind_dead == "deactivating"
+                    and cur.get("runner_pid") is None
+                    and not _pid_matches(cur.get("stopper_pid"), cur.get("stopper_pid_start"), "stopper", rid=rid)
+                )
+                or (
+                    kind_dead == "active"
                     and not _pid_matches(cur.get("watchdog_pid"), cur.get("watchdog_pid_start"), "watchdog", rid=rid)
                 )
             )
@@ -403,6 +424,8 @@ def _reconcile_stale_pids(_status: dict[str, Any] | None = None) -> dict[str, An
             updated["progress"] = None
             updated["runner_pid"] = None
             updated["runner_pid_start"] = None
+            updated["stopper_pid"] = None
+            updated["stopper_pid_start"] = None
             updated["watchdog_pid"] = None
             updated["watchdog_pid_start"] = None
             updated["tunnel_pid"] = None
@@ -923,6 +946,8 @@ def cmd_use(args: argparse.Namespace) -> int:
             "cancel_requested": False,
             "runner_pid": None,
             "runner_pid_start": None,
+            "stopper_pid": None,
+            "stopper_pid_start": None,
             "tunnel_pid": None,
             "tunnel_pid_start": None,
             "watchdog_pid": None,
@@ -976,7 +1001,7 @@ def cmd_use(args: argparse.Namespace) -> int:
             "cancel_requested": False,
             "runner_pid": None,
             "runner_pid_start": None,
-            "reservation_id": None if (session is None or session_cleared) else reservation_id,
+            "reservation_id": None,
             "since_ms": None,
         }
         # Only clear session_id when a newly allocated session was confirmed stopped;
@@ -1029,10 +1054,21 @@ def _stop_one(rid: str, status: dict[str, Any], *, cancel_wait_s: float = 3.0) -
             models[rid] = cur
             return "cancel_pending", snapshot
 
+        stopper_alive = (
+            cur.get("unit") == "deactivating"
+            and cur.get("stopper_pid") is not None
+            and cur.get("stopper_pid") != os.getpid()
+            and _pid_matches(cur.get("stopper_pid"), cur.get("stopper_pid_start"), "stopper", rid=rid)
+        )
+        if stopper_alive:
+            return "cancel_pending", snapshot
+
         cur = dict(cur)
         cur["unit"] = "deactivating"
         cur["cancel_requested"] = False
         cur["reservation_id"] = stop_token
+        cur["stopper_pid"] = os.getpid()
+        cur["stopper_pid_start"] = _proc_starttime(os.getpid())
         cur["since_ms"] = int(time.time() * 1000)
         models[rid] = cur
         return "stop_now", snapshot
@@ -1080,6 +1116,8 @@ def _stop_one(rid: str, status: dict[str, Any], *, cancel_wait_s: float = 3.0) -
                 "cancel_requested": False,
                 "runner_pid": None,
                 "runner_pid_start": None,
+                "stopper_pid": None,
+                "stopper_pid_start": None,
                 "tunnel_pid": None,
                 "tunnel_pid_start": None,
                 "watchdog_pid": None,
@@ -1104,6 +1142,8 @@ def _stop_one(rid: str, status: dict[str, Any], *, cancel_wait_s: float = 3.0) -
             "cancel_requested": False,
             "runner_pid": None,
             "runner_pid_start": None,
+            "stopper_pid": None,
+            "stopper_pid_start": None,
             "tunnel_pid": None,
             "tunnel_pid_start": None,
             "watchdog_pid": None,
@@ -1155,7 +1195,10 @@ def cmd_stop(args: argparse.Namespace) -> int:
         rid
         for rid, m in (status.get("models") or {}).items()
         if isinstance(m, dict)
-        and (m.get("unit") in ("active", "activating") or (m.get("unit") == "failed" and m.get("session_id")))
+        and (
+            m.get("unit") in ("active", "activating", "deactivating")
+            or (m.get("unit") == "failed" and m.get("session_id"))
+        )
     ]
     failed = False
     for rid in targets:
@@ -1250,8 +1293,10 @@ def cmd_overlay(args: argparse.Namespace) -> int:
 def cmd_hold(args: argparse.Namespace) -> int:
     hold_dir = cloud_state_dir() / "holds" / args.recipe
     hold_dir.mkdir(parents=True, exist_ok=True)
-    marker = hold_dir / str(os.getpid())
-    marker.write_text(str(os.getpid()), encoding="utf-8")
+    pid = os.getpid()
+    start = _proc_starttime(pid)
+    marker = hold_dir / str(pid)
+    marker.write_text(f"{pid}:{start}\n" if start is not None else f"{pid}\n", encoding="utf-8")
     try:
         sys.stdin.read()
     except KeyboardInterrupt:

@@ -412,6 +412,39 @@ class TestStopAndPidSafety(unittest.TestCase):
         self.assertEqual(entry["session_id"], "sess-brand-new")
         self.assertEqual(entry["unit"], "activating")
 
+    def test_reconcile_recovers_stuck_deactivating_when_stopper_died(self) -> None:
+        initial = {
+            "schema": 1,
+            "models": {
+                "inkling-2-mini-colab": {
+                    "recipe": "inkling-2-mini-colab",
+                    "name": "Inkling 2 Mini",
+                    "provider": "colab",
+                    "unit": "deactivating",
+                    "runner_pid": None,
+                    "stopper_pid": 777777,
+                    "stopper_pid_start": 4444,
+                    "session_id": "sess-stuck-stop",
+                    "reservation_id": "stop-tok-1",
+                }
+            },
+            "providers": {},
+            "last": None,
+        }
+        save_cloud_status(initial, sync_bridge=False)
+
+        fake_drv = mock.Mock()
+        with mock.patch.object(cloud_ai, "_pid_matches", return_value=False):
+            with mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv):
+                with mock.patch.object(cloud_ai, "_notify"):
+                    final = cloud_ai._reconcile_stale_pids()
+
+        fake_drv.stop.assert_called_once_with("sess-stuck-stop")
+        entry = final["models"]["inkling-2-mini-colab"]
+        self.assertEqual(entry["unit"], "inactive")
+        self.assertIsNone(entry["session_id"])
+        self.assertIsNone(entry["stopper_pid"])
+
     def test_reconcile_stale_pids_preserves_session_id_on_stop_failure(self) -> None:
         status = {
             "schema": 1,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import socket
 import subprocess
 import threading
@@ -98,10 +99,67 @@ class IdleWatchdogProxy:
             self._last_activity = _boottime()
             self._warned = False
 
+    @staticmethod
+    def _proc_starttime(pid: int) -> int | None:
+        try:
+            stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            rparen = stat_text.rfind(")")
+            if rparen < 0:
+                return None
+            fields = stat_text[rparen + 2 :].split()
+            if len(fields) > 19:
+                return int(fields[19])
+        except (OSError, ValueError):
+            return None
+        return None
+
     def is_held(self) -> bool:
         if not self.hold_dir or not self.hold_dir.is_dir():
             return False
-        return any(self.hold_dir.iterdir())
+        alive_hold = False
+        for marker in list(self.hold_dir.iterdir()):
+            if not marker.is_file():
+                continue
+            try:
+                raw = marker.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                continue
+            pid_str, _, start_str = raw.partition(":")
+            pid_token = pid_str.strip() or marker.name
+            try:
+                pid = int(pid_token)
+            except ValueError:
+                # Non-PID hold file: remove stale unknown markers rather than disabling auto-stop forever.
+                try:
+                    marker.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            expected_start: int | None = None
+            if start_str.strip():
+                try:
+                    expected_start = int(start_str.strip())
+                except ValueError:
+                    expected_start = -1
+            is_alive = False
+            if pid > 0:
+                try:
+                    os.kill(pid, 0)
+                    is_alive = True
+                except OSError:
+                    is_alive = False
+            if is_alive and expected_start is not None:
+                actual_start = self._proc_starttime(pid)
+                if actual_start is None or actual_start != expected_start:
+                    is_alive = False
+            if is_alive:
+                alive_hold = True
+            else:
+                try:
+                    marker.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return alive_hold
 
     def start(self) -> int:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
