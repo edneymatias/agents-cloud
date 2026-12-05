@@ -441,6 +441,7 @@ class ColabDriver(CloudDriver):
         with log_path.open("a", encoding="utf-8") as lf:
             lf.write(f"\n=== Provisioning {recipe_id} on Colab {gpu} at {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
 
+        uncertain_session = False
         for attempt in range(attempts):
             if on_progress:
                 detail = f"Allocating Colab {gpu}" if attempt == 0 else f"Retrying Colab {gpu} ({attempt + 1}/{attempts})"
@@ -453,6 +454,7 @@ class ColabDriver(CloudDriver):
                     extra_env={"COLAB_CLI_ASSIGN_RETRIES": "0"},
                 )
             except DriverError as exc:
+                uncertain_session = True
                 last_error = str(exc)
                 with log_path.open("a", encoding="utf-8") as lf:
                     lf.write(f"[attempt {attempt + 1}/{attempts}] {last_error}\n")
@@ -489,7 +491,13 @@ class ColabDriver(CloudDriver):
                 continue
             break
 
-        raise DriverError(summarize_colab_error(last_error, gpu))
+        err = DriverError(summarize_colab_error(last_error, gpu))
+        if uncertain_session:
+            try:
+                self.stop(session_name)
+            except DriverError:
+                setattr(err, "uncertain_session_id", session_name)
+        raise err
 
     def ensure_ssh_key(self) -> Path:
         """Create a dedicated passphrase-less ed25519 key for ephemeral cloud GPU tunnels."""
@@ -812,7 +820,7 @@ nohup /content/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SECON
         if proc.returncode == 0:
             return
         combined = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
-        if any(tok in combined for tok in ("not found", "does not exist", "no such session", "already stopped", "404")):
+        if any(tok in combined for tok in ("not found", "does not exist", "no such session", "already stopped")):
             return
         detail = summarize_colab_error(proc.stderr or proc.stdout or "", "")
         raise DriverError(detail or f"Failed to stop Colab session {session_id} (exit {proc.returncode})")

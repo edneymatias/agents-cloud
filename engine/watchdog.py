@@ -121,37 +121,30 @@ class IdleWatchdogProxy:
             if not marker.is_file():
                 continue
             try:
-                raw = marker.read_text(encoding="utf-8", errors="replace").strip()
+                with marker.open("r", encoding="utf-8", errors="replace") as fh:
+                    raw = fh.read(64).strip()
             except OSError:
-                continue
-            pid_str, _, start_str = raw.partition(":")
-            pid_token = pid_str.strip() or marker.name
-            try:
-                pid = int(pid_token)
-            except ValueError:
-                # Non-PID hold file: remove stale unknown markers rather than disabling auto-stop forever.
                 try:
                     marker.unlink(missing_ok=True)
                 except OSError:
                     pass
                 continue
-            expected_start: int | None = None
-            if start_str.strip():
+            pid_str, sep, start_str = raw.partition(":")
+            is_alive = False
+            if sep:
                 try:
+                    pid = int(pid_str.strip())
                     expected_start = int(start_str.strip())
                 except ValueError:
+                    pid = -1
                     expected_start = -1
-            is_alive = False
-            if pid > 0:
-                try:
-                    os.kill(pid, 0)
-                    is_alive = True
-                except OSError:
-                    is_alive = False
-            if is_alive and expected_start is not None:
-                actual_start = self._proc_starttime(pid)
-                if actual_start is None or actual_start != expected_start:
-                    is_alive = False
+                if pid > 0 and expected_start > 0:
+                    try:
+                        os.kill(pid, 0)
+                        actual_start = self._proc_starttime(pid)
+                        is_alive = actual_start is not None and actual_start == expected_start
+                    except OSError:
+                        is_alive = False
             if is_alive:
                 alive_hold = True
             else:

@@ -987,6 +987,9 @@ def cmd_use(args: argparse.Namespace) -> int:
                 "tunnel",
                 rid=rid,
             )
+        uncertain_sid = getattr(exc, "uncertain_session_id", None) if session is None else None
+        if uncertain_sid:
+            _record_unconfirmed_session(str(uncertain_sid), provider_id, rid, err)
         session_cleared = session is not None
         if session is not None:
             try:
@@ -996,7 +999,7 @@ def cmd_use(args: argparse.Namespace) -> int:
                 err = f"{err} (remote stop unconfirmed: {stop_exc})"
         fail_patch: dict[str, Any] = {
             "unit": "failed",
-            "phase": "failed" if (session is None or session_cleared) else "stop_failed",
+            "phase": "failed" if (session is None or session_cleared) and not uncertain_sid else "stop_failed",
             "error": err,
             "cancel_requested": False,
             "runner_pid": None,
@@ -1004,6 +1007,8 @@ def cmd_use(args: argparse.Namespace) -> int:
             "reservation_id": None,
             "since_ms": None,
         }
+        if uncertain_sid:
+            fail_patch["session_id"] = str(uncertain_sid)
         # Only clear session_id when a newly allocated session was confirmed stopped;
         # never wipe any pre-existing unconfirmed session handle on failure.
         if session is not None and session_cleared:
@@ -1105,14 +1110,44 @@ def _stop_one(rid: str, status: dict[str, Any], *, cancel_wait_s: float = 3.0) -
             stop_err = str(exc) or "Remote stop failed"
 
     if stop_ok:
+        try:
+            _update_model_entry(
+                status,
+                rid,
+                {
+                    "unit": "inactive",
+                    "phase": "stopped",
+                    "progress": None,
+                    "error": "",
+                    "cancel_requested": False,
+                    "runner_pid": None,
+                    "runner_pid_start": None,
+                    "stopper_pid": None,
+                    "stopper_pid_start": None,
+                    "tunnel_pid": None,
+                    "tunnel_pid_start": None,
+                    "watchdog_pid": None,
+                    "watchdog_pid_start": None,
+                    "reservation_id": None,
+                    "session_id": None,
+                    "since_ms": None,
+                },
+                expected_reservation=stop_token,
+            )
+        except _ReservationLostError:
+            pass
+        return True, ""
+
+    # Preserve session_id and surface the failure so the user can retry stopping a billable session.
+    try:
         _update_model_entry(
             status,
             rid,
             {
-                "unit": "inactive",
-                "phase": "stopped",
+                "unit": "failed",
+                "phase": "stop_failed",
                 "progress": None,
-                "error": "",
+                "error": f"Stop unconfirmed: {stop_err}",
                 "cancel_requested": False,
                 "runner_pid": None,
                 "runner_pid_start": None,
@@ -1123,36 +1158,13 @@ def _stop_one(rid: str, status: dict[str, Any], *, cancel_wait_s: float = 3.0) -
                 "watchdog_pid": None,
                 "watchdog_pid_start": None,
                 "reservation_id": None,
-                "session_id": None,
                 "since_ms": None,
             },
             expected_reservation=stop_token,
         )
-        return True, ""
-
-    # Preserve session_id and surface the failure so the user can retry stopping a billable session.
-    _update_model_entry(
-        status,
-        rid,
-        {
-            "unit": "failed",
-            "phase": "stop_failed",
-            "progress": None,
-            "error": f"Stop unconfirmed: {stop_err}",
-            "cancel_requested": False,
-            "runner_pid": None,
-            "runner_pid_start": None,
-            "stopper_pid": None,
-            "stopper_pid_start": None,
-            "tunnel_pid": None,
-            "tunnel_pid_start": None,
-            "watchdog_pid": None,
-            "watchdog_pid_start": None,
-            "reservation_id": None,
-            "since_ms": None,
-        },
-        expected_reservation=stop_token,
-    )
+    except _ReservationLostError:
+        if session_id and provider_id:
+            _record_unconfirmed_session(str(session_id), str(provider_id), rid, stop_err)
     return False, stop_err
 
 
@@ -1334,7 +1346,7 @@ def cmd_watchdog(args: argparse.Namespace) -> int:
         except (OSError, json.JSONDecodeError):
             data = {}
         if args.recipe not in (data.get("models") or {}):
-            sync_agent_local_bridge(load_cloud_status())
+            mutate_cloud_status(lambda _rec: None, sync_bridge=True)
         try:
             last_local_mtime[0] = local_status_path.stat().st_mtime
         except OSError:
