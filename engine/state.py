@@ -97,7 +97,6 @@ def save_cloud_status(record: dict[str, Any], sync_bridge: bool = True) -> dict[
         write_atomic(sdir / "status.json", json.dumps(record, indent=2) + "\n")
         if sync_bridge:
             sync_agent_local_bridge(record)
-            sync_pi_cloud_extension(record)
     return record
 
 
@@ -123,7 +122,6 @@ def mutate_cloud_status(
         write_atomic(sdir / "status.json", json.dumps(record, indent=2) + "\n")
         if sync_bridge:
             sync_agent_local_bridge(record)
-            sync_pi_cloud_extension(record)
     return record, result
 
 
@@ -273,20 +271,6 @@ def _cloud_text_targets(cloud_status: dict[str, Any]) -> list[dict[str, Any]]:
             }
         )
     return targets
-
-
-def sync_pi_cloud_extension(cloud_status: dict[str, Any]) -> None:
-    pi_agent_dir = Path(os.environ.get("PI_CODING_AGENT_DIR", Path.home() / ".pi" / "agent"))
-    if not pi_agent_dir.is_dir():
-        return
-    ext_path = pi_agent_dir / "extensions" / "omarchy-cloud.ts"
-    targets = _cloud_text_targets(cloud_status)
-    if not targets:
-        if ext_path.exists():
-            ext_path.unlink()
-        return
-    ext_path.parent.mkdir(parents=True, exist_ok=True)
-    write_atomic(ext_path, _pi_extension_source(targets))
 
 
 def write_pi_overlay(recipe_id: str, cloud_status: dict[str, Any]) -> tuple[str, str, str]:
