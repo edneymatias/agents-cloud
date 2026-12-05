@@ -27,7 +27,7 @@ from collectors import (  # noqa: E402
     scan_pi_sessions,
 )
 from engine.providers import get_driver  # noqa: E402
-from engine.state import write_atomic  # noqa: E402
+from engine.state import save_provider_gpu_cache, write_atomic  # noqa: E402
 
 AGENT_ID = "runpod"
 AGENT_NAME = "RunPod"
@@ -83,6 +83,15 @@ def collect_record(force: bool = False, driver: Any = None) -> dict[str, Any]:
             fetched_at = now_ms()
             if balance_obj is not None:
                 cache.save([], balance={**balance_obj, "tierLabel": tier_label})
+            # Refresh live GPU pricing & availability cache alongside balance polling.
+            try:
+                list_fn = getattr(drv, "list_gpus", None)
+                if callable(list_fn):
+                    gpus = list_fn()
+                    if isinstance(gpus, list) and gpus:
+                        save_provider_gpu_cache(AGENT_ID, gpus)
+            except Exception:
+                pass
         else:
             authenticated = snap.authenticated
             status_text = snap.error or "Unable to check RunPod balance"

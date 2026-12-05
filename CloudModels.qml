@@ -234,7 +234,10 @@ Item {
     command: forceNext
       ? ["python3", root.collectorScript, "--write", "--force"]
       : ["python3", root.collectorScript, "--write"]
-    onExited: forceNext = false
+    onExited: {
+      forceNext = false
+      root.refreshList()
+    }
   }
 
   Process {
@@ -243,7 +246,10 @@ Item {
     command: forceNext
       ? ["python3", root.runpodCollectorScript, "--write", "--force"]
       : ["python3", root.runpodCollectorScript, "--write"]
-    onExited: forceNext = false
+    onExited: {
+      forceNext = false
+      root.refreshList()
+    }
   }
 
   Process {

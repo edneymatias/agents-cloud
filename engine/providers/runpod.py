@@ -539,6 +539,22 @@ class RunPodDriver(CloudDriver):
         with log_path.open("a", encoding="utf-8") as lf:
             lf.write(f"Pod {pod_id} RUNNING at {ssh_user}@{ssh_host}:{ssh_port} ({chosen_tier})\n")
 
+        actual_rate: float | None = None
+        if entry:
+            cand_rate = entry.get("community_price") if chosen_tier == "COMMUNITY" else entry.get("secure_price")
+            if isinstance(cand_rate, (int, float)) and float(cand_rate) > 0:
+                actual_rate = round(float(cand_rate), 2)
+
+        meta: dict[str, Any] = {
+            "ssh_host": ssh_host,
+            "ssh_port": ssh_port,
+            "ssh_user": ssh_user,
+            "cloud": chosen_tier,
+            "gpu_id": gpu_id,
+        }
+        if actual_rate is not None:
+            meta["cost_rate"] = actual_rate
+
         return SessionHandle(
             provider=self.id,
             session_id=pod_id,
@@ -548,13 +564,7 @@ class RunPodDriver(CloudDriver):
             local_port=0,
             started_ms=int(time.time() * 1000),
             log_path=str(log_path),
-            meta={
-                "ssh_host": ssh_host,
-                "ssh_port": ssh_port,
-                "ssh_user": ssh_user,
-                "cloud": chosen_tier,
-                "gpu_id": gpu_id,
-            },
+            meta=meta,
         )
 
     def _session_ssh(self, session: SessionHandle) -> tuple[str, int, str]:

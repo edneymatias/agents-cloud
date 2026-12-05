@@ -48,3 +48,11 @@ provider = "runpod"
 gpu = "RTX 4000 Ada"
 images = ["flux2-klein-4b-runpod"]
 music = ["ace-step-1.5-turbo-runpod"]
+
+# Fallback wildcard so dynamic cheapest-GPU switches on RunPod preserve the Recommended pick.
+[[class]]
+provider = "runpod"
+gpu = "*"
+recipes = ["inkling-2-mini-runpod"]
+images = ["qwen-image-20b-runpod"]
+music = ["ace-step-1.5-turbo-runpod"]

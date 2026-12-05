@@ -28,10 +28,12 @@ from engine.state import (  # noqa: E402
     cloud_state_dir,
     ensure_api_key,
     load_cloud_status,
+    load_provider_gpu_cache,
     local_state_dir,
     mutate_cloud_status,
     save_cloud_list,
     save_cloud_usage,
+    save_provider_gpu_cache,
     sync_agent_local_bridge,
     write_opencode_overlay,
     write_pi_overlay,
@@ -475,10 +477,39 @@ def _reconcile_stale_pids(_status: dict[str, Any] | None = None) -> dict[str, An
     return load_cloud_status()
 
 
+def _load_live_pricing(auth_map: dict[str, tuple[bool, str]] | None = None) -> dict[str, dict[str, dict[str, Any]]]:
+    """Load cached live GPU pricing/stock per provider (hydrating once if missing & authed)."""
+    pricing: dict[str, dict[str, dict[str, Any]]] = {}
+    for pid, driver_cls in DRIVERS.items():
+        if not callable(getattr(driver_cls, "list_gpus", None)):
+            continue
+        cached = load_provider_gpu_cache(pid)
+        if not cached and auth_map is not None:
+            authed, _ = auth_map.get(pid, (False, ""))
+            if authed:
+                try:
+                    drv = get_driver(pid)
+                    gpus = drv.list_gpus()  # type: ignore[attr-defined]
+                    if isinstance(gpus, list) and gpus:
+                        save_provider_gpu_cache(pid, gpus)
+                        cached = load_provider_gpu_cache(pid)
+                except Exception:
+                    pass
+        if cached:
+            pricing[pid] = cached
+    return pricing
+
+
 def _refresh_list(catalog: CloudCatalog, _status: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     fresh = _reconcile_stale_pids()
     auth_map, eligible_map = _probe_providers()
-    entries = catalog.list_entries(auth_map, fresh.get("models") or {}, eligible_by_provider=eligible_map)
+    live_pricing = _load_live_pricing(auth_map)
+    entries = catalog.list_entries(
+        auth_map,
+        fresh.get("models") or {},
+        eligible_by_provider=eligible_map,
+        live_pricing_by_provider=live_pricing,
+    )
     save_cloud_list(entries)
     return entries
 
@@ -701,7 +732,8 @@ def cmd_use(args: argparse.Namespace) -> int:
         print(f"Error: Unknown cloud recipe '{rid}'", file=sys.stderr)
         return 1
 
-    targets = catalog.targets_for(rid, provider=args.provider)
+    live_pricing = _load_live_pricing()
+    targets = catalog.targets_for(rid, provider=args.provider, live_pricing_by_provider=live_pricing)
     if not targets:
         print(f"Error: Recipe '{rid}' has no target for provider '{args.provider}'", file=sys.stderr)
         return 1
@@ -877,10 +909,14 @@ def cmd_use(args: argparse.Namespace) -> int:
             should_cancel=_is_cancelled,
         )
         # Always persist the newly created provider session_id before checking cancellation.
+        session_patch: dict[str, Any] = {"session_id": session.session_id, "log_path": session.log_path}
+        actual_cost = (session.meta or {}).get("cost_rate")
+        if isinstance(actual_cost, (int, float)) and float(actual_cost) > 0:
+            session_patch["cost_rate"] = round(float(actual_cost), 2)
         status = _update_model_entry(
             status,
             rid,
-            {"session_id": session.session_id, "log_path": session.log_path},
+            session_patch,
             expected_reservation=reservation_id,
         )
         if _is_cancelled():

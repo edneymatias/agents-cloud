@@ -92,6 +92,32 @@ class TestCatalog(unittest.TestCase):
         unauthed = self.catalog.list_entries({"colab": (False, "Sign in first")})
         self.assertTrue(all(not e["available"] for e in unauthed))
 
+    def test_live_pricing_picks_cheapest_in_stock_gpu_and_preserves_best(self) -> None:
+        live_pricing = {
+            "runpod": {
+                "a40": {"cost_rate": 0.45, "available": True},
+                "rtx a6000": {"cost_rate": 0.31, "available": True},
+                "rtx pro 4500": {"cost_rate": 0.29, "available": False},
+                "l40": {"cost_rate": 0.69, "available": True},
+            }
+        }
+        entries = self.catalog.list_entries(
+            {"runpod": (True, "")},
+            live_pricing_by_provider=live_pricing,
+        )
+        by_id = {e["id"]: e for e in entries}
+        inkling = by_id["inkling-2-mini-runpod"]
+        # RTX PRO 4500 is cheaper ($0.29) but out of stock, so RTX A6000 ($0.31) wins over A40 ($0.45).
+        self.assertEqual(inkling["gpu"], "RTX A6000")
+        self.assertAlmostEqual(inkling["cost_rate"], 0.31)
+        # Wildcard gpu="*" in best.toml keeps Recommended even after dynamic GPU swap.
+        self.assertTrue(inkling["best"])
+
+        targets = self.catalog.targets_for("inkling-2-mini-runpod", provider="runpod", live_pricing_by_provider=live_pricing)
+        self.assertEqual(targets[0]["gpu"], "RTX A6000")
+        self.assertEqual(targets[1]["gpu"], "A40")
+        self.assertEqual(targets[-1]["gpu"], "RTX PRO 4500")
+
 
 if __name__ == "__main__":
     unittest.main()

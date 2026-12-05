@@ -233,6 +233,7 @@ class RunPodDriverTests(unittest.TestCase):
         self.assertEqual(session.meta["ssh_host"], "194.68.245.10")
         self.assertEqual(session.meta["ssh_port"], 22045)
         self.assertEqual(session.meta["cloud"], "SECURE")
+        self.assertAlmostEqual(session.meta["cost_rate"], 0.59)
 
     def test_provision_partial_failure_cleans_up_pod_and_marks_uncertain_on_stop_error(self) -> None:
         import io
