@@ -12,7 +12,7 @@
   "cloud.signInColabDesc": "Authenticate with google-colab-cli to unlock cloud GPU recipes",
   "cloud.signInRunPodDesc": "Paste your RunPod API key (Settings → API Keys) to connect your account",
   "cloud.signingIn": "Signing in...",
-  "cloud.connectedNoRecipes": "Connected to RunPod. GPU recipes will appear here once configured.",
+  "cloud.connectedNoRecipes": "All available GPU recipes for this provider are already added.",
   "cloud.providerColab": "Colab",
   "cloud.allocating": "Allocating GPU",
   "cloud.downloading": "Downloading model",

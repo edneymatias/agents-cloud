@@ -6,10 +6,12 @@ gpus = ["L4", "A100", "G4"]
 
 bootstrap_script = """
 export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
-WORK_DIR="/content/omarchy-cloud/acestep"
+WORK_BASE="${OMARCHY_CLOUD_WORK_DIR:-/content/omarchy-cloud}"
+WORK_DIR="${WORK_BASE}/acestep"
 BIN_DIR="$WORK_DIR/bin"
 MODELS_DIR="$WORK_DIR/models"
 mkdir -p "$BIN_DIR" "$MODELS_DIR"
+chmod 700 "$WORK_BASE" "$WORK_DIR"
 cd "$WORK_DIR"
 
 ACE_ARCHIVE="ace-server-linux-x86_64-cuda.tar.gz"
@@ -30,7 +32,7 @@ echo "[2/3] Downloading ACE-Step weights from Hugging Face (stdlib + curl, LFS S
 python3 - <<'PY'
 import hashlib, json, os, subprocess, urllib.parse, urllib.request
 
-models_dir = "/content/omarchy-cloud/acestep/models"
+models_dir = os.path.join(os.environ.get("OMARCHY_CLOUD_WORK_DIR", "/content/omarchy-cloud"), "acestep", "models")
 token = os.environ.get("HF_TOKEN", "").strip()
 artifacts = json.loads(os.environ["OMARCHY_CLOUD_ARTIFACTS_JSON"])
 

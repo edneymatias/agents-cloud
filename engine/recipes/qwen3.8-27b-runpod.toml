@@ -1,0 +1,51 @@
+name = "Qwen3.8 27B"
+runtime = "tensorfold-x86-cuda"
+vendor = "qwen"
+architecture = "dense"
+reasoning = true
+input = ["text"]
+
+[[target]]
+provider = "runpod"
+gpu = "A40"
+cost_rate = 0.35
+cost_unit = "USD/h"
+cold_start_s = 65
+
+[[target]]
+provider = "runpod"
+gpu = "RTX A6000"
+cost_rate = 0.33
+cost_unit = "USD/h"
+cold_start_s = 65
+
+[[target]]
+provider = "runpod"
+gpu = "L40"
+cost_rate = 0.69
+cost_unit = "USD/h"
+cold_start_s = 60
+
+[[target]]
+provider = "runpod"
+gpu = "A100 SXM"
+cost_rate = 1.39
+cost_unit = "USD/h"
+cold_start_s = 55
+
+[[artifacts]]
+repo = "TensorFold/Qwen3.8-27B-MLX-4bit"
+license = "apache-2.0"
+dest = "model"
+
+[[variant]]
+default = true
+ctx = 65536
+peak_gpu_gib = 18.5
+
+[tunnel]
+local_port = 18111
+idle_stop_minutes = 15
+
+[server]
+args = ["--context", "65536"]

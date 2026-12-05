@@ -15,6 +15,21 @@ class TestCatalog(unittest.TestCase):
         self.assertIn("qwen3-14b-colab-t4", self.catalog.recipes)
         self.assertIn("flux2-klein-4b-colab", self.catalog.recipes)
         self.assertIn("ace-step-1.5-turbo-colab", self.catalog.recipes)
+        # v0.3.0 RunPod recipes
+        for rid in (
+            "inkling-2-mini-runpod",
+            "qwen3.8-27b-runpod",
+            "qwen3.8-flash-next-runpod",
+            "qwen3-coder-30b-runpod",
+            "ace-step-1.5-turbo-runpod",
+            "flux2-klein-4b-runpod",
+            "flux1-dev-runpod",
+            "qwen-image-20b-runpod",
+        ):
+            self.assertIn(rid, self.catalog.recipes)
+            targets = self.catalog.targets_for(rid, provider="runpod")
+            self.assertTrue(targets, f"Missing runpod targets in {rid}")
+            self.assertEqual(targets[0].get("cost_unit"), "USD/h")
 
     def test_eligible_gpu_filtering(self) -> None:
         entries = self.catalog.list_entries(
@@ -56,6 +71,13 @@ class TestCatalog(unittest.TestCase):
         self.assertTrue(self.catalog.is_best("qwen3-14b-colab-t4", "colab", "T4"))
         self.assertTrue(self.catalog.is_best("qwen-image-20b-colab", "colab", "G4"))
         self.assertTrue(self.catalog.is_best("ace-step-1.5-turbo-colab", "colab", "G4"))
+        # RunPod best recommendations
+        self.assertTrue(self.catalog.is_best("inkling-2-mini-runpod", "runpod", "A40"))
+        self.assertTrue(self.catalog.is_best("qwen3.8-flash-next-runpod", "runpod", "A100 PCIe"))
+        self.assertTrue(self.catalog.is_best("qwen3-coder-30b-runpod", "runpod", "RTX 4090"))
+        self.assertTrue(self.catalog.is_best("qwen-image-20b-runpod", "runpod", "RTX 4090"))
+        self.assertTrue(self.catalog.is_best("ace-step-1.5-turbo-runpod", "runpod", "RTX 4000 Ada"))
+        self.assertTrue(self.catalog.is_best("flux2-klein-4b-runpod", "runpod", "RTX 4000 Ada"))
 
     def test_list_entries_auth_and_measurements(self) -> None:
         entries = self.catalog.list_entries({"colab": (True, "")})

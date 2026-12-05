@@ -12,7 +12,7 @@
   "cloud.signInColabDesc": "Autentique com google-colab-cli para liberar receitas de GPU na nuvem",
   "cloud.signInRunPodDesc": "Cole sua chave de API do RunPod (Settings → API Keys) para conectar sua conta",
   "cloud.signingIn": "Entrando...",
-  "cloud.connectedNoRecipes": "Conectado ao RunPod. As receitas de GPU aparecerão aqui assim que configuradas.",
+  "cloud.connectedNoRecipes": "Todas as receitas de GPU disponíveis para este provedor já foram adicionadas.",
   "cloud.providerColab": "Colab",
   "cloud.allocating": "Alocando GPU",
   "cloud.downloading": "Baixando modelo",

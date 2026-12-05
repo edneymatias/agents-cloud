@@ -1,0 +1,58 @@
+name = "Qwen3-Coder 30B-A3B"
+vendor = "qwen"
+kind = "text"
+runtime = "ollama-x86-cuda"
+architecture = "moe"
+input = ["text"]
+download_gib = 18.6
+
+[[target]]
+provider = "runpod"
+gpu = "RTX 4090"
+cost_rate = 0.34
+cost_unit = "USD/h"
+cold_start_s = 90
+warm_start_s = 15
+
+[[target]]
+provider = "runpod"
+gpu = "L4"
+cost_rate = 0.44
+cost_unit = "USD/h"
+cold_start_s = 95
+warm_start_s = 15
+
+[[target]]
+provider = "runpod"
+gpu = "RTX PRO 4000"
+cost_rate = 0.50
+cost_unit = "USD/h"
+cold_start_s = 95
+warm_start_s = 15
+
+[[target]]
+provider = "runpod"
+gpu = "L40"
+cost_rate = 0.69
+cost_unit = "USD/h"
+cold_start_s = 90
+warm_start_s = 15
+
+[[artifacts]]
+repo = "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF"
+quant = "Q4_K_M"
+files = ["Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"]
+model = "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"
+
+[[variant]]
+id = "q4_k_m"
+default = true
+ctx = 65536
+peak_gpu_gib = 19.5
+
+[tunnel]
+local_port = 18113
+idle_stop_minutes = 15
+
+[server]
+args = ["--ctx-size", "65536", "--n-gpu-layers", "99", "--jinja", "--flash-attn", "on"]

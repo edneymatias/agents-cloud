@@ -50,6 +50,42 @@ Item {
     return out
   }
 
+  function modelsForProvider(providerId) {
+    var pid = String(providerId || "").toLowerCase()
+    if (!pid) return []
+    var out = []
+    var list = cloudTextModels || []
+    for (var i = 0; i < list.length; i++) {
+      var m = list[i]
+      if (m && String(m.provider || "").toLowerCase() === pid) out.push(m)
+    }
+    return out
+  }
+
+  function orphanModels(providersList) {
+    var known = {}
+    var plist = providersList || []
+    for (var i = 0; i < plist.length; i++) {
+      var p = plist[i]
+      if (p && p.providerId) known[String(p.providerId).toLowerCase()] = true
+    }
+    var out = []
+    var list = cloudTextModels || []
+    for (var j = 0; j < list.length; j++) {
+      var m = list[j]
+      var pid = m ? String(m.provider || "").toLowerCase() : ""
+      if (m && !known[pid]) out.push(m)
+    }
+    return out
+  }
+
+  function formatCostRate(rate, unit) {
+    if (rate == null) return ""
+    var u = String(unit || "CU/h")
+    if (u === "USD/h") return "$" + Commons.I18n.formatNumber(rate, 2) + "/h"
+    return Commons.I18n.formatNumber(rate, 2) + " " + u
+  }
+
   readonly property var cloudProviders: [
     { id: "colab", name: "Colab", fullName: "Google Colab", iconId: "colab", authMode: "oauth" },
     { id: "runpod", name: "RunPod", fullName: "RunPod", iconId: "runpod", authMode: "apikey" }
@@ -114,7 +150,7 @@ Item {
     if (item.decode_tok_s != null) parts.push(Commons.I18n.formatNumber(Math.round(item.decode_tok_s), 0) + " tok/s")
     if (item.context != null) parts.push(Commons.I18n.formatNumber(Math.round(Number(item.context) / 1024), 0) + "K")
     if (item.ctx != null && item.context == null) parts.push(Commons.I18n.formatNumber(Math.round(Number(item.ctx) / 1024), 0) + "K")
-    if (item.cost_rate != null) parts.push(Commons.I18n.formatNumber(item.cost_rate, 2) + " " + String(item.cost_unit || "CU/h"))
+    if (item.cost_rate != null) parts.push(formatCostRate(item.cost_rate, item.cost_unit))
     return parts.join(" · ")
   }
 
@@ -356,10 +392,12 @@ Item {
     ])
   }
 
-  function factsFor(item) {
+  function factsFor(item, omitProvider) {
     if (!item) return ""
     var parts = []
-    if (item.provider || item.gpu) {
+    if (omitProvider) {
+      if (item.gpu) parts.push(String(item.gpu))
+    } else if (item.provider || item.gpu) {
       var label = String(item.provider || "").toUpperCase()
       if (item.gpu) label = label ? (label + " " + item.gpu) : String(item.gpu)
       parts.push(label)
@@ -368,7 +406,7 @@ Item {
     if (item.decode_tok_s != null) parts.push(Commons.I18n.formatNumber(Math.round(item.decode_tok_s), 0) + " tok/s")
     if (item.context != null) parts.push(Commons.I18n.formatNumber(Math.round(Number(item.context) / 1024), 0) + "K")
     if (item.ctx != null && item.context == null) parts.push(Commons.I18n.formatNumber(Math.round(Number(item.ctx) / 1024), 0) + "K")
-    if (item.cost_rate != null) parts.push(Commons.I18n.formatNumber(item.cost_rate, 2) + " " + String(item.cost_unit || "CU/h"))
+    if (item.cost_rate != null) parts.push(formatCostRate(item.cost_rate, item.cost_unit))
     return parts.join(" · ")
   }
 

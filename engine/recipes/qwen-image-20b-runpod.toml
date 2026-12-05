@@ -1,0 +1,67 @@
+name = "Qwen-Image 20B"
+vendor = "qwen"
+kind = "image"
+edit = false
+runtime = "sdcpp-x86-cuda"
+download_gib = 18.2
+
+[[target]]
+provider = "runpod"
+gpu = "RTX 4090"
+cost_rate = 0.34
+cost_unit = "USD/h"
+cold_start_s = 75
+warm_start_s = 15
+
+[[target]]
+provider = "runpod"
+gpu = "L4"
+cost_rate = 0.44
+cost_unit = "USD/h"
+cold_start_s = 85
+warm_start_s = 15
+
+[[target]]
+provider = "runpod"
+gpu = "RTX PRO 4000"
+cost_rate = 0.50
+cost_unit = "USD/h"
+cold_start_s = 80
+warm_start_s = 15
+
+[[target]]
+provider = "runpod"
+gpu = "L40"
+cost_rate = 0.69
+cost_unit = "USD/h"
+cold_start_s = 75
+warm_start_s = 15
+
+[[artifacts]]
+repo = "city96/Qwen-Image-gguf"
+license = "apache-2.0"
+files = ["qwen-image-Q4_K_M.gguf"]
+model = "qwen-image-Q4_K_M.gguf"
+
+[[artifacts]]
+repo = "unsloth/Qwen2.5-VL-7B-Instruct-GGUF"
+license = "apache-2.0"
+files = ["Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf"]
+text_encoder = "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf"
+
+[[artifacts]]
+repo = "Qwen/Qwen-Image"
+license = "apache-2.0"
+files = ["vae/diffusion_pytorch_model.safetensors"]
+vae = "vae/diffusion_pytorch_model.safetensors"
+
+[[variant]]
+peak_ram_gib = 20
+peak_gpu_gib = 19.5
+
+[tunnel]
+local_port = 1234
+idle_stop_minutes = 15
+
+[server]
+args = ["--cfg-scale", "2.5", "--steps", "20", "--sampling-method", "euler", "--flow-shift", "3", "--offload-to-cpu"]

@@ -6,10 +6,12 @@ gpus = ["L4", "A100", "G4"]
 
 bootstrap_script = """
 export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
-WORK_DIR="/content/omarchy-cloud/sdcpp"
+WORK_BASE="${OMARCHY_CLOUD_WORK_DIR:-/content/omarchy-cloud}"
+WORK_DIR="${WORK_BASE}/sdcpp"
 BIN_DIR="$WORK_DIR/bin"
 MODELS_DIR="$WORK_DIR/models"
 mkdir -p "$BIN_DIR" "$MODELS_DIR"
+chmod 700 "$WORK_BASE" "$WORK_DIR"
 cd "$WORK_DIR"
 
 SD_ARCHIVE="sd-server-linux-x86_64-cuda.tar.gz"
@@ -30,7 +32,7 @@ echo "[2/3] Downloading diffusion model weights from Hugging Face (stdlib + curl
 mapfile -d '' -t MODEL_ARGS < <(python3 - <<'PY'
 import hashlib, json, os, subprocess, sys, urllib.parse, urllib.request
 
-models_dir = "/content/omarchy-cloud/sdcpp/models"
+models_dir = os.path.join(os.environ.get("OMARCHY_CLOUD_WORK_DIR", "/content/omarchy-cloud"), "sdcpp", "models")
 token = os.environ.get("HF_TOKEN", "").strip()
 artifacts = json.loads(os.environ["OMARCHY_CLOUD_ARTIFACTS_JSON"])
 role_flags = {

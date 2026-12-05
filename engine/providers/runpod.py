@@ -5,7 +5,11 @@ from __future__ import annotations
 import getpass
 import json
 import os
+import shlex
+import socket
 import stat
+import subprocess
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -16,6 +20,9 @@ from .base import CloudDriver, DriverError, ProgressCallback, SessionHandle, Tun
 
 API_BASE_URL = "https://api.runpod.io"
 DEFAULT_TIMEOUT_S = 20
+DEFAULT_POD_IMAGE = "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404"
+DEFAULT_CONTAINER_DISK_GB = 120
+PROVISION_POLL_TIMEOUT_S = 240
 
 
 def _config_dir() -> Path:
@@ -23,8 +30,32 @@ def _config_dir() -> Path:
     return base / "omarchy" / "cloud-models"
 
 
+def _state_dir() -> Path:
+    base = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
+    return base / "omarchy" / "cloud-models"
+
+
 def key_file_path() -> Path:
     return _config_dir() / "runpod.key"
+
+
+def _is_runpod_capacity_error(detail: str) -> bool:
+    low = (detail or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "no available",
+            "not available",
+            "unavailable",
+            "out of stock",
+            "no resources",
+            "no machines",
+            "capacity",
+            "supply",
+            "insufficient",
+            "no instances",
+        )
+    )
 
 
 class RunPodDriver(CloudDriver):
@@ -32,9 +63,17 @@ class RunPodDriver(CloudDriver):
     display_name = "RunPod"
     cost_unit = "USD/h"
 
-    def __init__(self, base_url: str = API_BASE_URL, timeout_s: float = DEFAULT_TIMEOUT_S) -> None:
+    def __init__(
+        self,
+        base_url: str = API_BASE_URL,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+        pod_image: str = DEFAULT_POD_IMAGE,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout_s = timeout_s
+        self.pod_image = pod_image
+        self.log_dir = _state_dir() / "logs"
+        self._gpu_cache: tuple[float, list[dict[str, Any]]] | None = None
 
     def _load_api_key(self) -> str:
         env_key = os.environ.get("RUNPOD_API_KEY", "").strip()
@@ -70,6 +109,78 @@ class RunPodDriver(CloudDriver):
         os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
         return path
 
+    def ensure_ssh_key(self) -> tuple[Path, str]:
+        """Ensure our dedicated passphrase-less ed25519 key exists (never offering personal ~/.ssh keys)."""
+        key_dir = _config_dir()
+        key_dir.mkdir(parents=True, exist_ok=True)
+        key_path = key_dir / "id_ed25519"
+        pub_path = key_dir / "id_ed25519.pub"
+        if not key_path.is_file():
+            proc = subprocess.run(
+                ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key_path), "-C", "omarchy-cloud-models"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise DriverError(f"Failed to generate SSH key: {(proc.stderr or proc.stdout).strip()}")
+        os.chmod(key_path, 0o600)
+        if not pub_path.is_file():
+            proc = subprocess.run(
+                ["ssh-keygen", "-y", "-f", str(key_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0 or not proc.stdout.strip():
+                raise DriverError(f"Failed to derive SSH public key: {(proc.stderr or proc.stdout).strip()}")
+            pub_path.write_text(proc.stdout.strip() + " omarchy-cloud-models\n", encoding="utf-8")
+        pub_text = pub_path.read_text(encoding="utf-8").strip()
+        if not pub_text:
+            raise DriverError("Dedicated SSH public key is empty.")
+        return key_path, pub_text
+
+    def _clear_known_host(self, host: str, port: int) -> None:
+        kh = self._known_hosts_path()
+        if not kh.is_file():
+            return
+        target = f"[{host}]:{int(port)}" if int(port) != 22 else host
+        subprocess.run(
+            ["ssh-keygen", "-R", target, "-f", str(kh)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def _known_hosts_path(self) -> Path:
+        sdir = _state_dir()
+        sdir.mkdir(parents=True, exist_ok=True)
+        return sdir / "known_hosts"
+
+    def _ssh_base_args(self, key_path: Path, host: str, port: int, user: str) -> list[str]:
+        return [
+            "ssh",
+            "-i",
+            str(key_path),
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            f"UserKnownHostsFile={self._known_hosts_path()}",
+            "-o",
+            "ConnectTimeout=15",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-p",
+            str(int(port)),
+            f"{user}@{host}",
+        ]
+
     def _request(
         self,
         method: str,
@@ -94,7 +205,7 @@ class RunPodDriver(CloudDriver):
         headers = {
             "Authorization": f"Bearer {token}",
             "Accept": "application/json",
-            "User-Agent": "agents-cloud/0.2",
+            "User-Agent": "agents-cloud/0.3",
         }
         data: bytes | None = None
         if body is not None:
@@ -124,7 +235,9 @@ class RunPodDriver(CloudDriver):
                 raise DriverError("RunPod API key rejected (unauthorized).") from exc
             if exc.code == 403:
                 raise DriverError(f"RunPod API key missing permission: {detail or 'forbidden'}") from exc
-            raise DriverError(f"RunPod API HTTP {exc.code}: {detail or exc.reason}") from exc
+            err = DriverError(f"RunPod API HTTP {exc.code}: {detail or exc.reason}")
+            setattr(err, "http_status", exc.code)
+            raise err from exc
         except urllib.error.URLError as exc:
             raise DriverError(f"Unable to reach RunPod API: {exc.reason}") from exc
         except OSError as exc:
@@ -149,7 +262,6 @@ class RunPodDriver(CloudDriver):
             key = getpass.getpass("RunPod API key: ").strip()
         if not key:
             raise DriverError("RunPod API key is required.")
-        # Validate against REST API v2 account or balance endpoint.
         account = self._request("GET", "/v2/account", api_key=key)
         if not isinstance(account, dict) or not account.get("id"):
             raise DriverError("RunPod API key did not return a valid account.")
@@ -204,7 +316,7 @@ class RunPodDriver(CloudDriver):
                         {
                             "id": str(pod.get("id") or ""),
                             "name": str(pod.get("name") or ""),
-                            "gpu": str(gpu_cfg.get("type") or gpu_cfg.get("displayName") or ""),
+                            "gpu": str(gpu_cfg.get("id") or gpu_cfg.get("type") or ""),
                             "cost_per_hr": cost_val,
                         }
                     )
@@ -221,8 +333,10 @@ class RunPodDriver(CloudDriver):
             raw=json.dumps(bal) if isinstance(bal, dict) else "",
         )
 
-    def list_gpus(self) -> list[dict[str, Any]]:
+    def list_gpus(self, *, use_cache: bool = False) -> list[dict[str, Any]]:
         """Query live RunPod GPU catalog, pricing, and pod availability via REST API v2."""
+        if use_cache and self._gpu_cache is not None and (time.monotonic() - self._gpu_cache[0]) < 60.0:
+            return list(self._gpu_cache[1])
         resp = self._request(
             "GET",
             "/v2/catalog/gpus",
@@ -273,23 +387,48 @@ class RunPodDriver(CloudDriver):
                 item["display_name"],
             )
         )
+        self._gpu_cache = (time.monotonic(), list(out))
         return out
 
-    def check_availability(self, gpu: str) -> bool | None:
+    def _find_gpu_entry(self, gpu: str, *, use_cache: bool = True) -> dict[str, Any] | None:
         target = str(gpu or "").strip().lower()
         if not target:
             return None
+        for g in self.list_gpus(use_cache=use_cache):
+            if target in (g["id"].lower(), g["display_name"].lower()):
+                return g
+        return None
+
+    def check_availability(self, gpu: str) -> bool | None:
         try:
-            gpus = self.list_gpus()
+            entry = self._find_gpu_entry(gpu, use_cache=False)
         except DriverError:
             return None
-        for g in gpus:
-            if target in (g["id"].lower(), g["display_name"].lower()):
-                stock = g["stock_status"].strip().upper()
-                if not stock or stock == "NONE":
-                    return False
-                return True
-        return False
+        if not entry:
+            return False
+        stock = entry["stock_status"].strip().upper()
+        if not stock or stock == "NONE":
+            return False
+        return True
+
+    def _extract_direct_ssh(self, pod: dict[str, Any]) -> tuple[str, int, str] | None:
+        ssh_obj = pod.get("ssh")
+        if isinstance(ssh_obj, dict):
+            direct = ssh_obj.get("direct")
+            if isinstance(direct, dict):
+                host = str(direct.get("host") or "").strip()
+                port = direct.get("port")
+                user = str(direct.get("username") or "root").strip() or "root"
+                if host and isinstance(port, int) and port > 0:
+                    return host, port, user
+        runtime = pod.get("runtime")
+        if isinstance(runtime, dict):
+            for p in runtime.get("ports") or []:
+                if not isinstance(p, dict):
+                    continue
+                if p.get("privatePort") == 22 and p.get("publicPort") and p.get("ip"):
+                    return str(p["ip"]).strip(), int(p["publicPort"]), "root"
+        return None
 
     def provision(
         self,
@@ -297,7 +436,139 @@ class RunPodDriver(CloudDriver):
         recipe_id: str,
         on_progress: ProgressCallback | None = None,
     ) -> SessionHandle:
-        raise DriverError("RunPod pod provisioning is coming in the next step after GPU pricing discovery.")
+        _, pub_key = self.ensure_ssh_key()
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = self.log_dir / f"{recipe_id}.log"
+
+        entry = self._find_gpu_entry(gpu, use_cache=True)
+        gpu_id = entry["id"] if entry else str(gpu)
+        # Prefer Community Cloud (40-60% cheaper), automatically falling back to Secure Cloud.
+        tiers: list[str] = []
+        if not entry or entry.get("community_cloud"):
+            tiers.append("COMMUNITY")
+        if not entry or entry.get("secure_cloud"):
+            tiers.append("SECURE")
+        if not tiers:
+            tiers = ["COMMUNITY", "SECURE"]
+
+        with log_path.open("a", encoding="utf-8") as lf:
+            lf.write(f"\n=== Provisioning {recipe_id} on RunPod {gpu} ({gpu_id}) at {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+
+        pod_id = ""
+        chosen_tier = ""
+        last_err = ""
+        for idx, tier in enumerate(tiers):
+            if on_progress:
+                on_progress("allocating", 0.06 + 0.02 * idx, f"Allocating RunPod {gpu} ({tier.title()})")
+            payload: dict[str, Any] = {
+                "name": f"omarchy-{recipe_id}-{int(time.time())}",
+                "cloud": tier,
+                "image": self.pod_image,
+                "gpu": {"id": gpu_id, "count": 1},
+                "disk": DEFAULT_CONTAINER_DISK_GB,
+                "ports": ["22/tcp"],
+                "startSsh": True,
+                # Inject only our dedicated public key — NEVER RUNPOD_API_KEY.
+                "env": {"PUBLIC_KEY": pub_key},
+            }
+            try:
+                created = self._request("POST", "/v2/pods", body=payload)
+            except DriverError as exc:
+                last_err = str(exc)
+                with log_path.open("a", encoding="utf-8") as lf:
+                    lf.write(f"[{tier}] create failed: {last_err}\n")
+                if _is_runpod_capacity_error(last_err) or getattr(exc, "http_status", None) in (400, 404, 409, 422, 503):
+                    continue
+                raise
+
+            if isinstance(created, dict) and created.get("id"):
+                pod_id = str(created["id"])
+                chosen_tier = tier
+                with log_path.open("a", encoding="utf-8") as lf:
+                    lf.write(f"[{tier}] created pod {pod_id}\n")
+                break
+            last_err = f"Unexpected RunPod create response: {created}"
+
+        if not pod_id:
+            raise DriverError(f"RunPod {gpu} temporarily unavailable ({last_err or 'no capacity'})")
+
+        # Poll GET /v2/pods/{pod_id} until RUNNING + direct SSH ip:port assigned.
+        deadline = time.monotonic() + PROVISION_POLL_TIMEOUT_S
+        ssh_endpoint: tuple[str, int, str] | None = None
+        try:
+            while time.monotonic() < deadline:
+                pod = self._request("GET", f"/v2/pods/{urllib.parse.quote(pod_id, safe='')}")
+                state = str(pod.get("status") or "").upper() if isinstance(pod, dict) else ""
+                if state in ("ERROR", "EXITED", "TERMINATED"):
+                    raise DriverError(f"RunPod pod {pod_id} entered terminal state {state}")
+                if state == "RUNNING":
+                    ssh_endpoint = self._extract_direct_ssh(pod)
+                    if ssh_endpoint is not None:
+                        break
+                if on_progress:
+                    on_progress("allocating", 0.12, f"Waiting for RunPod {gpu} SSH ({state or 'STARTING'})")
+                time.sleep(3.0)
+
+            if ssh_endpoint is None:
+                raise DriverError(f"Timed out waiting for RunPod pod {pod_id} SSH endpoint")
+
+            ssh_host, ssh_port, ssh_user = ssh_endpoint
+            # Wait briefly until sshd inside the freshly booted container accepts TCP connections.
+            tcp_deadline = min(deadline, time.monotonic() + 45.0)
+            tcp_ready = False
+            while time.monotonic() < tcp_deadline:
+                try:
+                    with socket.create_connection((ssh_host, ssh_port), timeout=5.0):
+                        tcp_ready = True
+                        break
+                except OSError:
+                    time.sleep(2.0)
+            if not tcp_ready:
+                raise DriverError(f"RunPod pod {pod_id} SSH port {ssh_host}:{ssh_port} did not accept connections")
+        except Exception as exc:
+            # Partial-failure safety: always terminate the created Pod so it never leaks billing.
+            err = exc if isinstance(exc, DriverError) else DriverError(str(exc))
+            try:
+                self.stop(pod_id)
+            except DriverError:
+                setattr(err, "uncertain_session_id", pod_id)
+            raise err from exc
+
+        self._clear_known_host(ssh_host, ssh_port)
+
+        with log_path.open("a", encoding="utf-8") as lf:
+            lf.write(f"Pod {pod_id} RUNNING at {ssh_user}@{ssh_host}:{ssh_port} ({chosen_tier})\n")
+
+        return SessionHandle(
+            provider=self.id,
+            session_id=pod_id,
+            gpu=gpu,
+            recipe_id=recipe_id,
+            remote_port=0,
+            local_port=0,
+            started_ms=int(time.time() * 1000),
+            log_path=str(log_path),
+            meta={
+                "ssh_host": ssh_host,
+                "ssh_port": ssh_port,
+                "ssh_user": ssh_user,
+                "cloud": chosen_tier,
+                "gpu_id": gpu_id,
+            },
+        )
+
+    def _session_ssh(self, session: SessionHandle) -> tuple[str, int, str]:
+        host = str((session.meta or {}).get("ssh_host") or "").strip()
+        port = (session.meta or {}).get("ssh_port")
+        user = str((session.meta or {}).get("ssh_user") or "root").strip() or "root"
+        if host and isinstance(port, int) and port > 0:
+            return host, port, user
+        pod = self._request("GET", f"/v2/pods/{urllib.parse.quote(session.session_id, safe='')}")
+        found = self._extract_direct_ssh(pod) if isinstance(pod, dict) else None
+        if not found:
+            raise DriverError(f"RunPod pod {session.session_id} has no direct SSH endpoint")
+        session.meta["ssh_host"], session.meta["ssh_port"], session.meta["ssh_user"] = found
+        return found
 
     def bootstrap(
         self,
@@ -307,7 +578,69 @@ class RunPodDriver(CloudDriver):
         api_key: str,
         on_progress: ProgressCallback | None = None,
     ) -> None:
-        raise DriverError("RunPod pod bootstrap is coming in the next step.")
+        bootstrap_script = str(runtime.get("bootstrap_script") or "").strip()
+        if not bootstrap_script:
+            raise DriverError(f"Runtime {runtime.get('id', '?')} has no bootstrap_script")
+
+        remote_port = int(runtime.get("port", 18100))
+        session.remote_port = remote_port
+        key_path, _ = self.ensure_ssh_key()
+        ssh_host, ssh_port, ssh_user = self._session_ssh(session)
+
+        env_vars = {
+            "OMARCHY_CLOUD_WORK_DIR": "/workspace/omarchy-cloud",
+            "OMARCHY_CLOUD_RECIPE": session.recipe_id,
+            "OMARCHY_CLOUD_PORT": str(remote_port),
+            "OMARCHY_CLOUD_API_KEY": api_key,
+            "OMARCHY_CLOUD_ARTIFACTS_JSON": json.dumps(recipe.get("artifacts", [])),
+            "OMARCHY_CLOUD_SERVER_ARGS": shlex.join(
+                [str(a) for a in (recipe.get("server", {}).get("args") or [])]
+            ),
+        }
+        key_env = (runtime.get("inputs") or {}).get("key", {}).get("env")
+        if key_env:
+            env_vars[str(key_env)] = api_key
+
+        exports = "\n".join(f"export {k}={shlex.quote(v)}" for k, v in env_vars.items())
+        full_script = f"#!/usr/bin/env bash\nset -euo pipefail\n{exports}\n{bootstrap_script}\n"
+
+        if on_progress:
+            on_progress("downloading", 0.25, "Bootstrapping runtime and downloading weights")
+
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        log_file = Path(session.log_path or (self.log_dir / f"{session.recipe_id}.log"))
+        ssh_cmd = self._ssh_base_args(key_path, ssh_host, ssh_port, ssh_user) + ["bash"]
+
+        retry_delays = (5, 10, 15)
+        rc = 1
+        for attempt in range(len(retry_delays) + 1):
+            with log_file.open("a", encoding="utf-8") as lf:
+                lf.write(f"\n--- RunPod bootstrap attempt {attempt + 1}/{len(retry_delays) + 1} at {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n")
+                try:
+                    proc = subprocess.run(
+                        ssh_cmd,
+                        input=full_script,
+                        stdout=lf,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        timeout=1800,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    lf.write("\n--- Bootstrap timed out after 1800s ---\n")
+                    raise DriverError("Bootstrap timed out on RunPod — click for logs") from exc
+            rc = proc.returncode
+            if rc == 0 or rc == 42:
+                break
+            if rc == 255 and attempt < len(retry_delays):
+                time.sleep(retry_delays[attempt])
+                continue
+            break
+
+        if rc != 0:
+            raise DriverError(f"Bootstrap failed on RunPod (exit {rc}) — click for logs")
+
+        if on_progress:
+            on_progress("starting", 0.9, "Opening local SSH tunnel")
 
     def open_tunnel(
         self,
@@ -315,7 +648,61 @@ class RunPodDriver(CloudDriver):
         remote_port: int,
         local_port: int,
     ) -> TunnelHandle:
-        raise DriverError("RunPod SSH tunnel is coming in the next step.")
+        key_path, _ = self.ensure_ssh_key()
+        ssh_host, ssh_port, ssh_user = self._session_ssh(session)
+        cmd = [
+            "ssh",
+            "-N",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            f"UserKnownHostsFile={self._known_hosts_path()}",
+            "-o",
+            "ConnectTimeout=15",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-i",
+            str(key_path),
+            "-L",
+            f"127.0.0.1:{int(local_port)}:127.0.0.1:{int(remote_port)}",
+            "-p",
+            str(int(ssh_port)),
+            f"{ssh_user}@{ssh_host}",
+        ]
+        log_file = Path(session.log_path or (self.log_dir / f"{session.recipe_id}.log"))
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        with log_file.open("a", encoding="utf-8") as lf:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+
+        deadline = time.monotonic() + 12.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise DriverError(f"RunPod SSH tunnel exited early (code {proc.returncode})")
+            try:
+                with socket.create_connection(("127.0.0.1", local_port), timeout=1.0):
+                    return TunnelHandle(local_port=local_port, remote_port=remote_port, pid=proc.pid)
+            except OSError:
+                time.sleep(0.25)
+
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        raise DriverError(f"Timed out opening RunPod SSH tunnel on 127.0.0.1:{local_port}")
 
     def status(self, session_id: str) -> str:
         if not session_id:
@@ -338,7 +725,13 @@ class RunPodDriver(CloudDriver):
     def stop(self, session_id: str) -> None:
         if not session_id:
             return
-        self._request("DELETE", f"/v2/pods/{urllib.parse.quote(session_id, safe='')}")
+        try:
+            self._request("DELETE", f"/v2/pods/{urllib.parse.quote(session_id, safe='')}")
+        except DriverError as exc:
+            # HTTP 404 confirms the Pod is already terminated/deleted.
+            if getattr(exc, "http_status", None) == 404:
+                return
+            raise
 
     def logs(self, session_id: str, lines: int = 100) -> str:
         if not session_id:
