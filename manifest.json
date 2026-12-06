@@ -5,7 +5,7 @@
   "version": "0.2.7",
   "author": "Edney Matias",
   "license": "MIT",
-  "description": "Drop-in fork of Omarchy Agents adding on-demand cloud GPU model recipes (Google Colab, extensible to RunPod/AWS/DO) with live CU metering and idle auto-stop.",
+  "description": "Drop-in fork of Omarchy Agents adding on-demand cloud GPU model recipes (Google Colab and RunPod) with live balance metering, live GPU pricing, and idle auto-stop.",
   "kinds": ["bar-widget"],
   "activation": "on-demand",
   "entryPoints": {
