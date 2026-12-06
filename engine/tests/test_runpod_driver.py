@@ -194,7 +194,9 @@ class RunPodDriverTests(unittest.TestCase):
                         400,
                         "Bad Request",
                         {},
-                        io.BytesIO(b'{"message": "No available instances"}'),
+                        io.BytesIO(
+                            b'{"detail":"There are no longer any instances available with the requested specifications. Please refresh and try again.","status":400,"title":"Bad Request"}'
+                        ),
                     )
                 return _FakeResponse({"id": "pod_abc123", "status": "PROVISIONING"})
             if req.full_url == "https://api.runpod.io/v2/pods/pod_abc123" and req.get_method() == "GET":
@@ -314,6 +316,12 @@ class RunPodDriverTests(unittest.TestCase):
         self.assertIn("BatchMode=yes", cmd)
         self.assertTrue(any("known_hosts" in a for a in cmd))
         self.assertIn("export OMARCHY_CLOUD_WORK_DIR=/workspace/omarchy-cloud", script)
+        self.assertIn("export OMARCHY_CLOUD_IDLE_STOP_SECONDS=900", script)
+        self.assertIn("ClientAliveInterval 15", script)
+        self.assertIn("ClientAliveCountMax 4", script)
+        self.assertIn("/workspace/omarchy-cloud/remote-watchdog.sh", script)
+        self.assertIn("runpodctl remove pod", script)
+        self.assertIn("sshd(-session)?:.*@(notty|pts)", script)
         self.assertNotIn("rpa_valid", script)
 
     def test_open_tunnel_uses_dedicated_key_and_loopback_forward(self) -> None:
@@ -377,6 +385,358 @@ class RunPodDriverTests(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", side_effect=err_500):
             with self.assertRaises(DriverError):
                 drv.stop("pod_err")
+
+    def test_provision_capacity_vs_permanent_errors_and_unknown_gpu(self) -> None:
+        import io
+        import urllib.error
+
+        drv = RunPodDriver()
+        drv._save_api_key("rpa_valid")
+        drv.log_dir = Path(self._tmp.name) / "logs"
+
+        catalog = {
+            "gpus": [
+                {
+                    "id": "NVIDIA A40",
+                    "name": "A40",
+                    "memory": 48,
+                    "secure": True,
+                    "community": True,
+                    "price": {"secure": 0.59, "community": 0.35},
+                    "availability": "MEDIUM",
+                }
+            ]
+        }
+
+        # 1. Unknown GPU fails before any POST /v2/pods.
+        posts: list[dict] = []
+
+        def fake_unknown(req, timeout=20):
+            if req.full_url.startswith("https://api.runpod.io/v2/catalog/gpus"):
+                return _FakeResponse(catalog)
+            if req.get_method() == "POST":
+                posts.append(json.loads(req.data.decode("utf-8")))
+            raise AssertionError(f"Unexpected call: {req.get_method()} {req.full_url}")
+
+        with (
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": self._tmp.name}, clear=False),
+            mock.patch.object(drv, "ensure_ssh_key", return_value=(Path(self._tmp.name) / "id_ed25519", "ssh-ed25519 TEST")),
+            mock.patch("urllib.request.urlopen", side_effect=fake_unknown),
+        ):
+            with self.assertRaises(DriverError) as ctx:
+                drv.provision("NVIDIA NonExistent 9999", "inkling-2-mini-runpod")
+        self.assertFalse(ctx.exception.capacity)
+        self.assertEqual(posts, [])
+
+        # 2. HTTP 400 "Insufficient balance" fails immediately with capacity=False (never falls back to SECURE).
+        posts.clear()
+
+        def fake_low_balance(req, timeout=20):
+            if req.full_url.startswith("https://api.runpod.io/v2/catalog/gpus"):
+                return _FakeResponse(catalog)
+            if req.get_method() == "POST":
+                posts.append(json.loads(req.data.decode("utf-8")))
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    400,
+                    "Bad Request",
+                    {},
+                    io.BytesIO(b'{"detail": "Insufficient balance to create pod"}'),
+                )
+            raise AssertionError(f"Unexpected call: {req.get_method()} {req.full_url}")
+
+        with (
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": self._tmp.name}, clear=False),
+            mock.patch.object(drv, "ensure_ssh_key", return_value=(Path(self._tmp.name) / "id_ed25519", "ssh-ed25519 TEST")),
+            mock.patch("urllib.request.urlopen", side_effect=fake_low_balance),
+        ):
+            with self.assertRaises(DriverError) as ctx:
+                drv.provision("A40", "inkling-2-mini-runpod")
+        self.assertFalse(ctx.exception.capacity)
+        self.assertIn("Insufficient balance", str(ctx.exception))
+        self.assertEqual(len(posts), 1)
+
+        # 3. Real RunPod v2 out-of-stock HTTP 400 on both tiers raises capacity=True.
+        posts.clear()
+
+        def fake_real_oos(req, timeout=20):
+            if req.full_url.startswith("https://api.runpod.io/v2/catalog/gpus"):
+                return _FakeResponse(catalog)
+            if req.get_method() == "POST":
+                posts.append(json.loads(req.data.decode("utf-8")))
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    400,
+                    "Bad Request",
+                    {},
+                    io.BytesIO(
+                        b'{"detail":"There are no longer any instances available with the requested specifications. Please refresh and try again.","status":400,"title":"Bad Request"}'
+                    ),
+                )
+            raise AssertionError(f"Unexpected call: {req.get_method()} {req.full_url}")
+
+        with (
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": self._tmp.name}, clear=False),
+            mock.patch.object(drv, "ensure_ssh_key", return_value=(Path(self._tmp.name) / "id_ed25519", "ssh-ed25519 TEST")),
+            mock.patch("urllib.request.urlopen", side_effect=fake_real_oos),
+        ):
+            with self.assertRaises(DriverError) as ctx:
+                drv.provision("A40", "inkling-2-mini-runpod")
+        self.assertTrue(ctx.exception.capacity)
+        self.assertEqual([p["cloud"] for p in posts], ["COMMUNITY", "SECURE"])
+
+    def test_ambiguous_create_reconciles_by_name_and_never_duplicates(self) -> None:
+        import urllib.error
+
+        drv = RunPodDriver()
+        drv._save_api_key("rpa_valid")
+        drv.log_dir = Path(self._tmp.name) / "logs"
+
+        catalog = {
+            "gpus": [
+                {
+                    "id": "NVIDIA A40",
+                    "name": "A40",
+                    "memory": 48,
+                    "secure": True,
+                    "community": True,
+                    "price": {"secure": 0.59, "community": 0.35},
+                    "availability": "MEDIUM",
+                }
+            ]
+        }
+
+        class _DummySock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        # Case A2: POST times out, first GET /v2/pods is empty, second GET finds the created pod -> adopts it!
+        post_names: list[str] = []
+        list_calls = [0]
+
+        def fake_adopt_second_poll(req, timeout=20):
+            if req.full_url.startswith("https://api.runpod.io/v2/catalog/gpus"):
+                return _FakeResponse(catalog)
+            if req.full_url == "https://api.runpod.io/v2/pods" and req.get_method() == "POST":
+                post_names.append(json.loads(req.data.decode("utf-8"))["name"])
+                raise urllib.error.URLError("timed out")
+            if req.full_url == "https://api.runpod.io/v2/pods" and req.get_method() == "GET":
+                list_calls[0] += 1
+                if list_calls[0] == 1:
+                    return _FakeResponse({"pods": []})
+                return _FakeResponse({"pods": [{"id": "pod_adopted_1", "name": post_names[0], "status": "RUNNING"}]})
+            if req.full_url == "https://api.runpod.io/v2/pods/pod_adopted_1":
+                return _FakeResponse(
+                    {
+                        "id": "pod_adopted_1",
+                        "status": "RUNNING",
+                        "ssh": {"direct": {"host": "194.68.245.10", "port": 22045, "username": "root"}},
+                    }
+                )
+            raise AssertionError(f"Unexpected call: {req.get_method()} {req.full_url}")
+
+        with (
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": self._tmp.name}, clear=False),
+            mock.patch.object(drv, "ensure_ssh_key", return_value=(Path(self._tmp.name) / "id_ed25519", "ssh-ed25519 TEST")),
+            mock.patch("urllib.request.urlopen", side_effect=fake_adopt_second_poll),
+            mock.patch("socket.create_connection", return_value=_DummySock()),
+            mock.patch("engine.providers.runpod.time.sleep"),
+        ):
+            session = drv.provision("A40", "inkling-2-mini-runpod")
+
+        self.assertEqual(len(post_names), 1)
+        self.assertEqual(list_calls[0], 2)
+        self.assertEqual(session.session_id, "pod_adopted_1")
+
+        # Case B: POST times out and GET never finds the pod within window -> capacity=False + pod_name in error, zero 2nd POST.
+        post_names.clear()
+        fake_now = [0.0]
+
+        def fake_clock() -> float:
+            return fake_now[0]
+
+        def fake_sleep(sec: float) -> None:
+            fake_now[0] += sec
+
+        def fake_never_found(req, timeout=20):
+            if req.full_url.startswith("https://api.runpod.io/v2/catalog/gpus"):
+                return _FakeResponse(catalog)
+            if req.full_url == "https://api.runpod.io/v2/pods" and req.get_method() == "POST":
+                post_names.append(json.loads(req.data.decode("utf-8"))["name"])
+                raise urllib.error.URLError("timed out")
+            if req.full_url == "https://api.runpod.io/v2/pods" and req.get_method() == "GET":
+                return _FakeResponse({"pods": []})
+            raise AssertionError(f"Unexpected call: {req.get_method()} {req.full_url}")
+
+        with (
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": self._tmp.name}, clear=False),
+            mock.patch.object(drv, "ensure_ssh_key", return_value=(Path(self._tmp.name) / "id_ed25519", "ssh-ed25519 TEST")),
+            mock.patch("urllib.request.urlopen", side_effect=fake_never_found),
+            mock.patch("engine.providers.runpod.time.monotonic", side_effect=fake_clock),
+            mock.patch("engine.providers.runpod.time.sleep", side_effect=fake_sleep),
+        ):
+            with self.assertRaises(DriverError) as ctx:
+                drv.provision("A40", "inkling-2-mini-runpod")
+        self.assertFalse(ctx.exception.capacity)
+        self.assertEqual(len(post_names), 1)
+        self.assertIn(post_names[0], str(ctx.exception))
+
+        # Case D: POST returns 200 without "id" -> reconciles without posting to next tier.
+        post_names.clear()
+        fake_now[0] = 0.0
+
+        def fake_200_no_id(req, timeout=20):
+            if req.full_url.startswith("https://api.runpod.io/v2/catalog/gpus"):
+                return _FakeResponse(catalog)
+            if req.full_url == "https://api.runpod.io/v2/pods" and req.get_method() == "POST":
+                post_names.append(json.loads(req.data.decode("utf-8"))["name"])
+                return _FakeResponse({"status": "PROVISIONING"})
+            if req.full_url == "https://api.runpod.io/v2/pods" and req.get_method() == "GET":
+                raise urllib.error.URLError("network down")
+            raise AssertionError(f"Unexpected call: {req.get_method()} {req.full_url}")
+
+        with (
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": self._tmp.name}, clear=False),
+            mock.patch.object(drv, "ensure_ssh_key", return_value=(Path(self._tmp.name) / "id_ed25519", "ssh-ed25519 TEST")),
+            mock.patch("urllib.request.urlopen", side_effect=fake_200_no_id),
+            mock.patch("engine.providers.runpod.time.monotonic", side_effect=fake_clock),
+            mock.patch("engine.providers.runpod.time.sleep", side_effect=fake_sleep),
+        ):
+            with self.assertRaises(DriverError) as ctx:
+                drv.provision("A40", "inkling-2-mini-runpod")
+        self.assertFalse(ctx.exception.capacity)
+        self.assertEqual(len(post_names), 1)
+
+    def test_provision_cancel_during_poll_deletes_pod_and_marks_cancelled(self) -> None:
+        drv = RunPodDriver()
+        drv._save_api_key("rpa_valid")
+        drv.log_dir = Path(self._tmp.name) / "logs"
+
+        deleted: list[str] = []
+        polls = [0]
+        cancelled = [False]
+
+        def fake_urlopen(req, timeout=20):
+            if req.full_url.startswith("https://api.runpod.io/v2/catalog/gpus"):
+                return _FakeResponse({"gpus": []})
+            if req.full_url == "https://api.runpod.io/v2/pods" and req.get_method() == "POST":
+                return _FakeResponse({"id": "pod_cancel_me"})
+            if req.full_url == "https://api.runpod.io/v2/pods/pod_cancel_me" and req.get_method() == "GET":
+                polls[0] += 1
+                cancelled[0] = True
+                return _FakeResponse({"id": "pod_cancel_me", "status": "RUNNING", "ssh": {"direct": None}})
+            if req.full_url == "https://api.runpod.io/v2/pods/pod_cancel_me" and req.get_method() == "DELETE":
+                deleted.append(req.full_url)
+                return _FakeResponse({})
+            raise AssertionError(f"Unexpected call: {req.get_method()} {req.full_url}")
+
+        with (
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": self._tmp.name}, clear=False),
+            mock.patch.object(drv, "ensure_ssh_key", return_value=(Path(self._tmp.name) / "id_ed25519", "ssh-ed25519 TEST")),
+            mock.patch("urllib.request.urlopen", side_effect=fake_urlopen),
+            mock.patch("engine.providers.runpod.time.sleep"),
+        ):
+            with self.assertRaises(DriverError) as ctx:
+                drv.provision("A40", "inkling-2-mini-runpod", should_cancel=lambda: cancelled[0])
+
+        self.assertTrue(ctx.exception.cancelled)
+        self.assertFalse(ctx.exception.capacity)
+        self.assertIsNone(ctx.exception.uncertain_session_id)
+        self.assertEqual(len(deleted), 1)
+
+    def test_missing_availability_returns_none_and_cache_marks_available(self) -> None:
+        from engine.state import load_provider_gpu_cache, save_provider_gpu_cache
+
+        drv = RunPodDriver()
+        drv._save_api_key("rpa_valid")
+        fake = _FakeResponse(
+            {
+                "gpus": [
+                    {
+                        "id": "NVIDIA A40",
+                        "name": "A40",
+                        "memory": 48,
+                        "secure": True,
+                        "community": True,
+                        "price": {"secure": 0.59, "community": 0.35},
+                        "availability": "",
+                    }
+                ]
+            }
+        )
+        with mock.patch("urllib.request.urlopen", return_value=fake):
+            self.assertIsNone(drv.check_availability("A40"))
+        with mock.patch("urllib.request.urlopen", return_value=fake):
+            self.assertIsNone(drv.check_availability("Unknown GPU"))
+
+        with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": self._tmp.name}, clear=False):
+            save_provider_gpu_cache(
+                "runpod",
+                [
+                    {
+                        "id": "NVIDIA A40",
+                        "display_name": "A40",
+                        "community_cloud": True,
+                        "secure_cloud": True,
+                        "community_price": 0.35,
+                        "secure_price": 0.59,
+                        "stock_status": "",
+                    }
+                ],
+            )
+            cached = load_provider_gpu_cache("runpod")
+        self.assertTrue(cached["a40"]["available"])
+
+    def test_logout_clears_caches_and_collector_respects_missing_key(self) -> None:
+        from engine import collector_runpod
+        from engine.state import save_provider_gpu_cache
+
+        env = {
+            "XDG_CONFIG_HOME": os.path.join(self._tmp.name, "cfg"),
+            "XDG_CACHE_HOME": os.path.join(self._tmp.name, "cache"),
+            "XDG_STATE_HOME": os.path.join(self._tmp.name, "state"),
+            "PI_CODING_AGENT_DIR": os.path.join(self._tmp.name, "pi-empty"),
+            "RUNPOD_API_KEY": "",
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            drv = RunPodDriver()
+            drv._save_api_key("rpa_valid")
+
+            def fake_urlopen(req, timeout=20):
+                if req.full_url.endswith("/v2/billing/balance"):
+                    return _FakeResponse({"balanceAmount": 15.0})
+                if req.full_url.endswith("/v2/pods"):
+                    return _FakeResponse({"pods": []})
+                if "catalog/gpus" in req.full_url:
+                    return _FakeResponse({"gpus": []})
+                raise AssertionError(req.full_url)
+
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                rec = collector_runpod.collect_record(force=True, driver=drv)
+            self.assertTrue(rec["ready"])
+            self.assertEqual(rec["balance"]["remaining"], 15.0)
+            save_provider_gpu_cache("runpod", [{"id": "NVIDIA A40", "display_name": "A40"}])
+
+            # Delete key directly (without logout) -> collector must NOT serve stale fresh balance cache.
+            key_file_path().unlink()
+            rec_after_delete = collector_runpod.collect_record(force=False, driver=drv)
+            self.assertFalse(rec_after_delete["ready"])
+            self.assertNotIn("balance", rec_after_delete)
+
+            # Re-save key + caches, then logout -> must remove key and both caches.
+            drv._save_api_key("rpa_valid")
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                collector_runpod.collect_record(force=True, driver=drv)
+            gpu_cache = save_provider_gpu_cache("runpod", [{"id": "NVIDIA A40", "display_name": "A40"}])
+            self.assertTrue(collector_runpod._cache_path().is_file())
+            self.assertTrue(gpu_cache.is_file())
+            drv.logout()
+            self.assertFalse(key_file_path().is_file())
+            self.assertFalse(collector_runpod._cache_path().is_file())
+            self.assertFalse(gpu_cache.is_file())
 
 
 if __name__ == "__main__":

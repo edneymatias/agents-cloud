@@ -12,7 +12,7 @@ import signal
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .base import (
     CloudDriver,
@@ -422,11 +422,23 @@ class ColabDriver(CloudDriver):
                 pass
         return snap
 
+    def _interruptible_sleep(self, seconds: float, should_cancel: Callable[[], bool] | None) -> bool:
+        """Sleep up to `seconds` in short slices; return True if cancelled."""
+        remaining = float(seconds)
+        while remaining > 0:
+            if should_cancel and should_cancel():
+                return True
+            step = min(1.0, remaining)
+            time.sleep(step)
+            remaining -= step
+        return bool(should_cancel and should_cancel())
+
     def provision(
         self,
         gpu: str,
         recipe_id: str,
         on_progress: ProgressCallback | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> SessionHandle:
         ok, reason = self.is_available()
         if not ok:
@@ -442,7 +454,11 @@ class ColabDriver(CloudDriver):
             lf.write(f"\n=== Provisioning {recipe_id} on Colab {gpu} at {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
 
         uncertain_session = False
+        cancelled = False
         for attempt in range(attempts):
+            if should_cancel and should_cancel():
+                cancelled = True
+                break
             if on_progress:
                 detail = f"Allocating Colab {gpu}" if attempt == 0 else f"Retrying Colab {gpu} ({attempt + 1}/{attempts})"
                 on_progress("allocating", 0.05 + 0.03 * attempt, detail)
@@ -459,7 +475,9 @@ class ColabDriver(CloudDriver):
                 with log_path.open("a", encoding="utf-8") as lf:
                     lf.write(f"[attempt {attempt + 1}/{attempts}] {last_error}\n")
                 if attempt < len(self.retry_delays):
-                    time.sleep(self.retry_delays[attempt])
+                    if self._interruptible_sleep(self.retry_delays[attempt], should_cancel):
+                        cancelled = True
+                        break
                     continue
                 break
 
@@ -487,16 +505,24 @@ class ColabDriver(CloudDriver):
 
             last_error = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
             if attempt < len(self.retry_delays) and is_transient_colab_error(last_error):
-                time.sleep(self.retry_delays[attempt])
+                if self._interruptible_sleep(self.retry_delays[attempt], should_cancel):
+                    cancelled = True
+                    break
                 continue
             break
 
-        err = DriverError(summarize_colab_error(last_error, gpu))
+        msg = "Allocation cancelled." if cancelled else summarize_colab_error(last_error, gpu)
+        err = DriverError(
+            msg,
+            capacity=(not cancelled and not uncertain_session and is_transient_colab_error(last_error)),
+            cancelled=cancelled,
+        )
         if uncertain_session:
             try:
                 self.stop(session_name)
             except DriverError:
-                setattr(err, "uncertain_session_id", session_name)
+                err.uncertain_session_id = session_name
+                err.capacity = False
         raise err
 
     def ensure_ssh_key(self) -> Path:
@@ -623,6 +649,20 @@ class ColabDriver(CloudDriver):
             env_vars[str(key_env)] = api_key
 
         remote_watchdog = r"""
+# Best-effort sshd ClientAliveInterval so suspended clients drop within ~60s.
+if [ -d /etc/ssh/sshd_config.d ] && command -v sshd >/dev/null 2>&1; then
+  if printf 'ClientAliveInterval 15\nClientAliveCountMax 4\n' > /etc/ssh/sshd_config.d/99-omarchy.conf 2>/dev/null \
+     && sshd -t >/dev/null 2>&1; then
+    SSHD_MASTER="$(awk '$4 == 1 && $2 ~ /^\(sshd\)$/ {print $1}' /proc/[0-9]*/stat 2>/dev/null | head -n1 || true)"
+    [ -z "$SSHD_MASTER" ] && SSHD_MASTER="$(pgrep -o -x sshd 2>/dev/null || true)"
+    if [ -n "$SSHD_MASTER" ]; then
+      kill -HUP "$SSHD_MASTER" 2>/dev/null || echo "[omarchy] Note: sshd HUP skipped on Colab" >&2
+    fi
+  else
+    rm -f /etc/ssh/sshd_config.d/99-omarchy.conf 2>/dev/null || true
+    echo "[omarchy] Note: sshd ClientAliveInterval not supported on this Colab runtime" >&2
+  fi
+fi
 # Remote dead-man's-switch: if the client SSH tunnel disappears for longer than
 # OMARCHY_CLOUD_IDLE_STOP_SECONDS (e.g. laptop suspended/crashed/offline),
 # unassign this Colab runtime via Colab's own TBE runtime server to stop CU billing.
@@ -642,7 +682,7 @@ TBE_ADDR="${TBE_ADDR:-172.28.0.1:8011}"
 ABSENT=0
 while true; do
   sleep 30
-  if pgrep -f 'sshd:.*@notty' >/dev/null 2>&1 || pgrep -f 'sshd:.*@pts' >/dev/null 2>&1; then
+  if pgrep -f 'sshd(-session)?:.*@(notty|pts)' >/dev/null 2>&1; then
     ABSENT=0
   else
     ABSENT=$((ABSENT + 30))

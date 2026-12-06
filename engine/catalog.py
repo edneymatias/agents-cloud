@@ -105,9 +105,10 @@ class CloudCatalog:
             cls_gpu = str(cls.get("gpu", "")).strip()
             picks = cls.get(list_key) or []
             if cls_gpu.lower() == gpu.lower():
-                return bool(picks) and str(picks[0]) == recipe_id
-            if cls_gpu == "*":
-                wildcard_match = bool(picks) and str(picks[0]) == recipe_id
+                if picks:
+                    return str(picks[0]) == recipe_id
+            elif cls_gpu == "*" and picks:
+                wildcard_match = str(picks[0]) == recipe_id
         return bool(wildcard_match)
 
     def list_entries(

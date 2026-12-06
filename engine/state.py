@@ -77,7 +77,7 @@ def load_provider_gpu_cache(provider: str, max_age_s: float = 1800.0) -> dict[st
         else:
             best_price = None
         stock = str(g.get("stock_status") or "").strip().upper()
-        available = bool(stock and stock != "NONE")
+        available = stock != "NONE"
         entry = {
             "id": str(g.get("id") or ""),
             "display_name": str(g.get("display_name") or g.get("id") or ""),
@@ -203,10 +203,31 @@ def save_cloud_list(entries: list[dict[str, Any]]) -> None:
     write_atomic(sdir / "list.json", json.dumps(entries, indent=2) + "\n")
 
 
+def load_cloud_usage() -> dict[str, Any]:
+    data = read_json(cloud_state_dir() / "usage.json", default={})
+    return data if isinstance(data, dict) else {}
+
+
 def save_cloud_usage(usage_map: dict[str, Any]) -> None:
     sdir = cloud_state_dir()
     sdir.mkdir(parents=True, exist_ok=True)
-    write_atomic(sdir / "usage.json", json.dumps(usage_map, indent=2) + "\n")
+    with (sdir / "usage.lock").open("a+", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        write_atomic(sdir / "usage.json", json.dumps(usage_map, indent=2) + "\n")
+
+
+def update_cloud_usage(updates: dict[str, Any]) -> dict[str, Any]:
+    """Merge per-provider usage snapshots into usage.json under an exclusive flock."""
+    sdir = cloud_state_dir()
+    sdir.mkdir(parents=True, exist_ok=True)
+    with (sdir / "usage.lock").open("a+", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = load_cloud_usage()
+        merged = dict(current)
+        for pid, entry in updates.items():
+            merged[str(pid)] = entry
+        write_atomic(sdir / "usage.json", json.dumps(merged, indent=2) + "\n")
+    return merged
 
 
 def _to_agent_local_model_record(rid: str, entry: dict[str, Any]) -> dict[str, Any]:

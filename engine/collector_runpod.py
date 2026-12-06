@@ -67,7 +67,19 @@ def collect_record(force: bool = False, driver: Any = None) -> dict[str, Any]:
     tier_label = ""
     authenticated = False
 
-    if kept and cache.fresh(force, allow_empty=True):
+    is_authed_fn = getattr(drv, "is_authenticated", None)
+    has_local_key = bool(is_authed_fn()) if callable(is_authed_fn) else True
+
+    if not has_local_key:
+        authenticated = False
+        balance_obj = None
+        status_text = "Not signed in to RunPod"
+        auth_help = AUTH_HELP
+        try:
+            cpath.unlink(missing_ok=True)
+        except OSError:
+            pass
+    elif kept and cache.fresh(force, allow_empty=True):
         authenticated = True
         balance_obj = _balance_record(kept.get("remaining"), str(kept.get("currency") or "USD"))
         tier_label = str(kept.get("tierLabel") or "")

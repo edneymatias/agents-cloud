@@ -118,6 +118,11 @@ class TestCatalog(unittest.TestCase):
         self.assertEqual(targets[1]["gpu"], "A40")
         self.assertEqual(targets[-1]["gpu"], "RTX PRO 4500")
 
+    def test_best_wildcard_applies_when_exact_gpu_class_omits_kind(self) -> None:
+        # RTX 4090 class defines recipes & images, but omits music; wildcard gpu="*" names ace-step-1.5-turbo-runpod.
+        self.assertTrue(self.catalog.is_best("ace-step-1.5-turbo-runpod", "runpod", "RTX 4090"))
+        self.assertFalse(self.catalog.is_best("flux1-dev-runpod", "runpod", "RTX 4090"))
+
 
 if __name__ == "__main__":
     unittest.main()

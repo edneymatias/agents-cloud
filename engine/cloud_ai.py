@@ -35,6 +35,7 @@ from engine.state import (  # noqa: E402
     save_cloud_usage,
     save_provider_gpu_cache,
     sync_agent_local_bridge,
+    update_cloud_usage,
     write_opencode_overlay,
     write_pi_overlay,
 )
@@ -47,8 +48,9 @@ WAIT_POLL_MAX_SECONDS = 90
 
 
 def _is_capacity_error(err: Exception | str) -> bool:
-    low = str(err).lower()
-    return any(tok in low for tok in ("503", "unavailable", "timed out", "capacity"))
+    if getattr(err, "uncertain_session_id", None):
+        return False
+    return bool(getattr(err, "capacity", False))
 
 
 class _AllocationCancelled(RuntimeError):
@@ -104,10 +106,17 @@ def _allocate_with_wait(
                 raise _AllocationCancelled("Allocation cancelled before provisioning.")
 
             try:
-                session = cand_driver.provision(gpu=cand_gpu, recipe_id=rid, on_progress=on_progress)
+                session = cand_driver.provision(
+                    gpu=cand_gpu,
+                    recipe_id=rid,
+                    on_progress=on_progress,
+                    should_cancel=should_cancel,
+                )
                 return session, cand_driver, cand_provider, cand_gpu
             except Exception as prov_exc:
                 last_prov_err = prov_exc
+                if getattr(prov_exc, "cancelled", False) and not getattr(prov_exc, "uncertain_session_id", None):
+                    raise _AllocationCancelled("Allocation cancelled during provisioning.") from prov_exc
                 if _is_capacity_error(prov_exc):
                     saw_capacity_block = True
                     continue
@@ -227,7 +236,7 @@ def _probe_providers() -> tuple[dict[str, tuple[bool, str]], dict[str, list[str]
             auth_result[pid] = (False, f"No {snap.unit} balance available on {driver.display_name}")
         else:
             auth_result[pid] = (True, "")
-    save_cloud_usage(usage_out)
+    update_cloud_usage(usage_out)
     return auth_result, eligible_result
 
 
@@ -518,6 +527,8 @@ def cmd_login(args: argparse.Namespace) -> int:
     driver = get_driver(args.provider)
     try:
         if getattr(args, "key_stdin", False):
+            if not getattr(driver, "supports_api_key_login", False):
+                raise DriverError(f"{driver.display_name} does not support API key sign-in.")
             raw_key = sys.stdin.readline().strip()
             if not raw_key:
                 raise DriverError("API key cannot be empty.")
@@ -622,7 +633,7 @@ def cmd_usage(args: argparse.Namespace) -> int:
             "error": snap.error,
             "fetched_ms": int(time.time() * 1000),
         }
-    save_cloud_usage(out)
+    update_cloud_usage(out)
     if args.json:
         print(json.dumps(out, indent=2))
     else:

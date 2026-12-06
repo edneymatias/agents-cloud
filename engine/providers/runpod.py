@@ -5,6 +5,7 @@ from __future__ import annotations
 import getpass
 import json
 import os
+import secrets
 import shlex
 import socket
 import stat
@@ -14,7 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .base import CloudDriver, DriverError, ProgressCallback, SessionHandle, TunnelHandle, UsageSnapshot
 
@@ -22,7 +23,13 @@ API_BASE_URL = "https://api.runpod.io"
 DEFAULT_TIMEOUT_S = 20
 DEFAULT_POD_IMAGE = "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404"
 DEFAULT_CONTAINER_DISK_GB = 120
-PROVISION_POLL_TIMEOUT_S = 240
+# RunPod REST API v2 reports status="RUNNING" immediately (~1.5s) before image pull finishes
+# and ssh.direct appears, so we use a single 600s ceiling until ssh.direct is exposed,
+# plus a dedicated 90s TCP readiness budget once ssh.direct is assigned.
+PROVISION_POLL_TIMEOUT_S = 600
+SSH_READY_TIMEOUT_S = 90
+CREATE_RECONCILE_WINDOW_S = 60
+CREATE_RECONCILE_INTERVAL_S = 5.0
 
 
 def _config_dir() -> Path:
@@ -35,33 +42,61 @@ def _state_dir() -> Path:
     return base / "omarchy" / "cloud-models"
 
 
+def _cache_root() -> Path:
+    return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "omarchy"
+
+
 def key_file_path() -> Path:
     return _config_dir() / "runpod.key"
 
 
+_NON_CAPACITY_TOKENS = (
+    "balance",
+    "credit",
+    "fund",
+    "billing",
+    "payment",
+    "quota",
+    "limit",
+    "unauthorized",
+    "forbidden",
+    "invalid",
+    "not found",
+    "unknown",
+)
+
+_CAPACITY_TOKENS = (
+    # Verified live against RunPod REST API v2 (HTTP 400):
+    # "There are no longer any instances available with the requested specifications."
+    "no longer any instances available",
+    "instances available",
+    "no available",
+    "not available",
+    "out of stock",
+    "no resources",
+    "no machines",
+    "no instances",
+    "no capacity",
+    "insufficient capacity",
+    "insufficient stock",
+    "supply",
+    "currently unavailable",
+    "temporarily unavailable",
+)
+
+
 def _is_runpod_capacity_error(detail: str) -> bool:
     low = (detail or "").lower()
-    return any(
-        tok in low
-        for tok in (
-            "no available",
-            "not available",
-            "unavailable",
-            "out of stock",
-            "no resources",
-            "no machines",
-            "capacity",
-            "supply",
-            "insufficient",
-            "no instances",
-        )
-    )
+    if any(tok in low for tok in _NON_CAPACITY_TOKENS):
+        return False
+    return any(tok in low for tok in _CAPACITY_TOKENS)
 
 
 class RunPodDriver(CloudDriver):
     id = "runpod"
     display_name = "RunPod"
     cost_unit = "USD/h"
+    supports_api_key_login = True
 
     def __init__(
         self,
@@ -224,7 +259,12 @@ class RunPodDriver(CloudDriver):
                     try:
                         err_json = json.loads(err_raw)
                         if isinstance(err_json, dict):
-                            detail = str(err_json.get("message") or err_json.get("error") or err_raw)
+                            detail = str(
+                                err_json.get("detail")
+                                or err_json.get("message")
+                                or err_json.get("error")
+                                or err_raw
+                            )
                         else:
                             detail = err_raw
                     except json.JSONDecodeError:
@@ -232,16 +272,20 @@ class RunPodDriver(CloudDriver):
             except Exception:
                 pass
             if exc.code == 401:
-                raise DriverError("RunPod API key rejected (unauthorized).") from exc
+                raise DriverError("RunPod API key rejected (unauthorized).", http_status=401) from exc
             if exc.code == 403:
-                raise DriverError(f"RunPod API key missing permission: {detail or 'forbidden'}") from exc
-            err = DriverError(f"RunPod API HTTP {exc.code}: {detail or exc.reason}")
-            setattr(err, "http_status", exc.code)
-            raise err from exc
+                raise DriverError(
+                    f"RunPod API key missing permission: {detail or 'forbidden'}",
+                    http_status=403,
+                ) from exc
+            raise DriverError(
+                f"RunPod API HTTP {exc.code}: {detail or exc.reason}",
+                http_status=exc.code,
+            ) from exc
         except urllib.error.URLError as exc:
-            raise DriverError(f"Unable to reach RunPod API: {exc.reason}") from exc
+            raise DriverError(f"Unable to reach RunPod API: {exc.reason}", http_status=None) from exc
         except OSError as exc:
-            raise DriverError(f"RunPod API network error: {exc}") from exc
+            raise DriverError(f"RunPod API network error: {exc}", http_status=None) from exc
 
         if not raw:
             return {}
@@ -268,10 +312,15 @@ class RunPodDriver(CloudDriver):
         self._save_api_key(key)
 
     def logout(self) -> None:
-        try:
-            key_file_path().unlink(missing_ok=True)
-        except OSError:
-            pass
+        for path in (
+            key_file_path(),
+            _cache_root() / "agents" / "runpod-balance.json",
+            _cache_root() / "cloud-models" / "gpus" / "runpod.json",
+        ):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def usage(self) -> UsageSnapshot:
         if not self._load_api_key():
@@ -405,11 +454,65 @@ class RunPodDriver(CloudDriver):
         except DriverError:
             return None
         if not entry:
-            return False
+            # Unknown GPU returns None so allocator calls provision() and fails fast instead of waiting 30m.
+            return None
         stock = entry["stock_status"].strip().upper()
-        if not stock or stock == "NONE":
+        if stock == "NONE":
             return False
+        if not stock:
+            return None
         return True
+
+    def _find_pod_by_name(self, pod_name: str) -> str | None:
+        pods_resp = self._request("GET", "/v2/pods")
+        pods = pods_resp.get("pods") if isinstance(pods_resp, dict) else []
+        if not isinstance(pods, list):
+            return None
+        for pod in pods:
+            if not isinstance(pod, dict):
+                continue
+            if str(pod.get("name") or "") != pod_name:
+                continue
+            state = str(pod.get("status") or "").upper()
+            if state in ("EXITED", "TERMINATED"):
+                continue
+            pid = str(pod.get("id") or "").strip()
+            if pid:
+                return pid
+        return None
+
+    def _reconcile_ambiguous_create(
+        self,
+        pod_name: str,
+        log_path: Path,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> str:
+        """Poll GET /v2/pods for up to CREATE_RECONCILE_WINDOW_S to adopt a Pod created during an ambiguous error."""
+        deadline = time.monotonic() + CREATE_RECONCILE_WINDOW_S
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                found = self._find_pod_by_name(pod_name)
+                if found:
+                    with log_path.open("a", encoding="utf-8") as lf:
+                        lf.write(f"[reconcile #{attempt}] adopted pod {found} for {pod_name}\n")
+                    return found
+            except DriverError as exc:
+                with log_path.open("a", encoding="utf-8") as lf:
+                    lf.write(f"[reconcile #{attempt}] GET /v2/pods failed: {exc}\n")
+
+            if should_cancel and should_cancel():
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(CREATE_RECONCILE_INTERVAL_S, remaining))
+
+        raise DriverError(
+            f"RunPod pod creation status uncertain ({pod_name}) — check the RunPod dashboard before retrying.",
+            capacity=False,
+        )
 
     def _extract_direct_ssh(self, pod: dict[str, Any]) -> tuple[str, int, str] | None:
         ssh_obj = pod.get("ssh")
@@ -435,12 +538,20 @@ class RunPodDriver(CloudDriver):
         gpu: str,
         recipe_id: str,
         on_progress: ProgressCallback | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> SessionHandle:
         _, pub_key = self.ensure_ssh_key()
         self.log_dir.mkdir(parents=True, exist_ok=True)
         log_path = self.log_dir / f"{recipe_id}.log"
 
-        entry = self._find_gpu_entry(gpu, use_cache=True)
+        catalog_gpus = self.list_gpus(use_cache=True)
+        target_low = str(gpu or "").strip().lower()
+        entry = next(
+            (g for g in catalog_gpus if target_low in (g["id"].lower(), g["display_name"].lower())),
+            None,
+        )
+        if catalog_gpus and entry is None:
+            raise DriverError(f"RunPod GPU '{gpu}' not found in the live catalog.", capacity=False)
         gpu_id = entry["id"] if entry else str(gpu)
         # Prefer Community Cloud (40-60% cheaper), automatically falling back to Secure Cloud.
         tiers: list[str] = []
@@ -457,11 +568,15 @@ class RunPodDriver(CloudDriver):
         pod_id = ""
         chosen_tier = ""
         last_err = ""
+        saw_capacity_failure = False
         for idx, tier in enumerate(tiers):
+            if should_cancel and should_cancel():
+                raise DriverError("Allocation cancelled.", cancelled=True, capacity=False)
             if on_progress:
                 on_progress("allocating", 0.06 + 0.02 * idx, f"Allocating RunPod {gpu} ({tier.title()})")
+            pod_name = f"omarchy-{recipe_id}-{int(time.time())}-{secrets.token_hex(3)}"
             payload: dict[str, Any] = {
-                "name": f"omarchy-{recipe_id}-{int(time.time())}",
+                "name": pod_name,
                 "cloud": tier,
                 "image": self.pod_image,
                 "gpu": {"id": gpu_id, "count": 1},
@@ -475,48 +590,92 @@ class RunPodDriver(CloudDriver):
                 created = self._request("POST", "/v2/pods", body=payload)
             except DriverError as exc:
                 last_err = str(exc)
+                http_code = getattr(exc, "http_status", None)
                 with log_path.open("a", encoding="utf-8") as lf:
-                    lf.write(f"[{tier}] create failed: {last_err}\n")
-                if _is_runpod_capacity_error(last_err) or getattr(exc, "http_status", None) in (400, 404, 409, 422, 503):
+                    lf.write(f"[{tier}] create failed (http={http_code}, name={pod_name}): {last_err}\n")
+                # Ambiguous transport / gateway errors: check GET /v2/pods before doing anything else.
+                if http_code is None or http_code in (502, 503, 504):
+                    pod_id = self._reconcile_ambiguous_create(pod_name, log_path, should_cancel=should_cancel)
+                    chosen_tier = tier
+                    break
+                # Explicit HTTP response: only fall back to next tier for genuine capacity/stock exhaustion.
+                if _is_runpod_capacity_error(last_err):
+                    saw_capacity_failure = True
                     continue
-                raise
+                raise DriverError(last_err, capacity=False, http_status=http_code) from exc
 
             if isinstance(created, dict) and created.get("id"):
                 pod_id = str(created["id"])
                 chosen_tier = tier
                 with log_path.open("a", encoding="utf-8") as lf:
-                    lf.write(f"[{tier}] created pod {pod_id}\n")
+                    lf.write(f"[{tier}] created pod {pod_id} ({pod_name})\n")
                 break
-            last_err = f"Unexpected RunPod create response: {created}"
+
+            with log_path.open("a", encoding="utf-8") as lf:
+                lf.write(f"[{tier}] unexpected 2xx create response without id ({pod_name}): {created}\n")
+            pod_id = self._reconcile_ambiguous_create(pod_name, log_path, should_cancel=should_cancel)
+            chosen_tier = tier
+            break
 
         if not pod_id:
-            raise DriverError(f"RunPod {gpu} temporarily unavailable ({last_err or 'no capacity'})")
+            if saw_capacity_failure:
+                raise DriverError(
+                    f"RunPod {gpu} temporarily unavailable ({last_err or 'no capacity'})",
+                    capacity=True,
+                )
+            raise DriverError(last_err or f"Failed to allocate RunPod {gpu}", capacity=False)
 
         # Poll GET /v2/pods/{pod_id} until RUNNING + direct SSH ip:port assigned.
-        deadline = time.monotonic() + PROVISION_POLL_TIMEOUT_S
+        # Single ceiling PROVISION_POLL_TIMEOUT_S (600s) covers cold image pulls (RunPod v2
+        # reports status="RUNNING" before container boot completes); SSH_READY_TIMEOUT_S (90s)
+        # starts once ssh.direct appears.
+        poll_start = time.monotonic()
+        deadline = poll_start + PROVISION_POLL_TIMEOUT_S
         ssh_endpoint: tuple[str, int, str] | None = None
+        last_logged_state: str | None = None
         try:
             while time.monotonic() < deadline:
+                if should_cancel and should_cancel():
+                    raise DriverError("Allocation cancelled.", cancelled=True, capacity=False)
                 pod = self._request("GET", f"/v2/pods/{urllib.parse.quote(pod_id, safe='')}")
                 state = str(pod.get("status") or "").upper() if isinstance(pod, dict) else ""
+                elapsed = int(time.monotonic() - poll_start)
+                if state != last_logged_state:
+                    with log_path.open("a", encoding="utf-8") as lf:
+                        lf.write(f"[+{elapsed}s] {last_logged_state or 'NONE'} -> {state or 'UNKNOWN'}\n")
+                    last_logged_state = state
                 if state in ("ERROR", "EXITED", "TERMINATED"):
-                    raise DriverError(f"RunPod pod {pod_id} entered terminal state {state}")
+                    raise DriverError(f"RunPod pod {pod_id} entered terminal state {state}", capacity=False)
                 if state == "RUNNING":
                     ssh_endpoint = self._extract_direct_ssh(pod)
                     if ssh_endpoint is not None:
+                        with log_path.open("a", encoding="utf-8") as lf:
+                            lf.write(f"[+{elapsed}s] ssh.direct ready: {ssh_endpoint[2]}@{ssh_endpoint[0]}:{ssh_endpoint[1]}\n")
                         break
                 if on_progress:
-                    on_progress("allocating", 0.12, f"Waiting for RunPod {gpu} SSH ({state or 'STARTING'})")
-                time.sleep(3.0)
+                    stage = "container/SSH" if state == "RUNNING" else (state or "STARTING")
+                    on_progress("allocating", 0.12, f"Waiting for RunPod {gpu} {stage} ({elapsed}s)")
+                sleep_left = 3.0
+                while sleep_left > 0:
+                    if should_cancel and should_cancel():
+                        raise DriverError("Allocation cancelled.", cancelled=True, capacity=False)
+                    step = min(1.0, sleep_left)
+                    time.sleep(step)
+                    sleep_left -= step
 
             if ssh_endpoint is None:
-                raise DriverError(f"Timed out waiting for RunPod pod {pod_id} SSH endpoint")
+                raise DriverError(
+                    f"RunPod pod {pod_id} did not expose direct SSH within {PROVISION_POLL_TIMEOUT_S}s",
+                    capacity=False,
+                )
 
             ssh_host, ssh_port, ssh_user = ssh_endpoint
-            # Wait briefly until sshd inside the freshly booted container accepts TCP connections.
-            tcp_deadline = min(deadline, time.monotonic() + 45.0)
+            # Wait up to SSH_READY_TIMEOUT_S for sshd inside the freshly booted container to accept TCP.
+            tcp_deadline = time.monotonic() + SSH_READY_TIMEOUT_S
             tcp_ready = False
             while time.monotonic() < tcp_deadline:
+                if should_cancel and should_cancel():
+                    raise DriverError("Allocation cancelled.", cancelled=True, capacity=False)
                 try:
                     with socket.create_connection((ssh_host, ssh_port), timeout=5.0):
                         tcp_ready = True
@@ -524,14 +683,28 @@ class RunPodDriver(CloudDriver):
                 except OSError:
                     time.sleep(2.0)
             if not tcp_ready:
-                raise DriverError(f"RunPod pod {pod_id} SSH port {ssh_host}:{ssh_port} did not accept connections")
+                raise DriverError(
+                    f"RunPod pod {pod_id} SSH port {ssh_host}:{ssh_port} did not accept connections within {SSH_READY_TIMEOUT_S}s",
+                    capacity=False,
+                )
         except Exception as exc:
-            # Partial-failure safety: always terminate the created Pod so it never leaks billing.
-            err = exc if isinstance(exc, DriverError) else DriverError(str(exc))
+            # Partial-failure / cancellation safety: always terminate the created Pod so it never leaks billing.
+            was_cancelled = bool(getattr(exc, "cancelled", False))
+            err = (
+                DriverError(str(exc), capacity=False, cancelled=was_cancelled)
+                if not isinstance(exc, DriverError)
+                else DriverError(
+                    str(exc),
+                    capacity=False,
+                    cancelled=was_cancelled,
+                    http_status=getattr(exc, "http_status", None),
+                )
+            )
             try:
                 self.stop(pod_id)
             except DriverError:
-                setattr(err, "uncertain_session_id", pod_id)
+                err.uncertain_session_id = pod_id
+                err.capacity = False
             raise err from exc
 
         self._clear_known_host(ssh_host, ssh_port)
@@ -597,11 +770,14 @@ class RunPodDriver(CloudDriver):
         key_path, _ = self.ensure_ssh_key()
         ssh_host, ssh_port, ssh_user = self._session_ssh(session)
 
+        idle_stop_s = max(300, int(recipe.get("_idle_stop_minutes") or 15) * 60)
         env_vars = {
             "OMARCHY_CLOUD_WORK_DIR": "/workspace/omarchy-cloud",
             "OMARCHY_CLOUD_RECIPE": session.recipe_id,
             "OMARCHY_CLOUD_PORT": str(remote_port),
             "OMARCHY_CLOUD_API_KEY": api_key,
+            "OMARCHY_CLOUD_IDLE_STOP_SECONDS": str(idle_stop_s),
+            "OMARCHY_CLOUD_POD_ID": session.session_id,
             "OMARCHY_CLOUD_ARTIFACTS_JSON": json.dumps(recipe.get("artifacts", [])),
             "OMARCHY_CLOUD_SERVER_ARGS": shlex.join(
                 [str(a) for a in (recipe.get("server", {}).get("args") or [])]
@@ -611,8 +787,92 @@ class RunPodDriver(CloudDriver):
         if key_env:
             env_vars[str(key_env)] = api_key
 
+        remote_watchdog = r"""
+# Configure sshd ClientAliveInterval so suspended laptops drop their dead TCP session within ~60s.
+if [ -d /etc/ssh/sshd_config.d ] && command -v sshd >/dev/null 2>&1; then
+  if printf 'ClientAliveInterval 15\nClientAliveCountMax 4\n' > /etc/ssh/sshd_config.d/99-omarchy.conf 2>/dev/null \
+     && sshd -t >/dev/null 2>&1; then
+    SSHD_MASTER="$(awk '$4 == 1 && $2 ~ /^\(sshd\)$/ {print $1}' /proc/[0-9]*/stat 2>/dev/null | head -n1 || true)"
+    [ -z "$SSHD_MASTER" ] && SSHD_MASTER="$(pgrep -o -x sshd 2>/dev/null || true)"
+    if [ -n "$SSHD_MASTER" ]; then
+      kill -HUP "$SSHD_MASTER" 2>/dev/null || echo "[omarchy] Warning: failed to HUP sshd master ($SSHD_MASTER)" >&2
+    fi
+  else
+    rm -f /etc/ssh/sshd_config.d/99-omarchy.conf 2>/dev/null || true
+    echo "[omarchy] Warning: sshd ClientAliveInterval check failed; keeping default sshd config" >&2
+  fi
+fi
+
+# Remote dead-man's-switch: if the client SSH tunnel disappears for longer than
+# OMARCHY_CLOUD_IDLE_STOP_SECONDS (e.g. laptop suspended/crashed/offline),
+# terminate this Pod using ONLY the Pod-scoped credentials injected by RunPod itself.
+mkdir -p /workspace/omarchy-cloud
+chmod 700 /workspace/omarchy-cloud
+cat <<'OMARCHY_WD' > /workspace/omarchy-cloud/remote-watchdog.sh
+#!/usr/bin/env bash
+LIMIT="${1:-900}"
+FALLBACK_POD_ID="${2:-}"
+if [ -r /etc/rp_environment ]; then
+  # shellcheck disable=SC1091
+  source /etc/rp_environment >/dev/null 2>&1 || true
+fi
+if [ -z "${RUNPOD_POD_ID:-}" ] && [ -r /proc/1/environ ]; then
+  RUNPOD_POD_ID="$(tr '\0' '\n' < /proc/1/environ 2>/dev/null | grep -m1 '^RUNPOD_POD_ID=' | cut -d= -f2- || true)"
+fi
+if [ -z "${RUNPOD_API_KEY:-}" ] && [ -r /proc/1/environ ]; then
+  RUNPOD_API_KEY="$(tr '\0' '\n' < /proc/1/environ 2>/dev/null | grep -m1 '^RUNPOD_API_KEY=' | cut -d= -f2- || true)"
+fi
+POD_ID="${RUNPOD_POD_ID:-$FALLBACK_POD_ID}"
+export RUNPOD_POD_ID="${POD_ID}"
+[ -n "${RUNPOD_API_KEY:-}" ] && export RUNPOD_API_KEY
+
+terminate_self() {
+  [ -z "$POD_ID" ] && return 1
+  if command -v runpodctl >/dev/null 2>&1; then
+    runpodctl remove pod "$POD_ID" >/dev/null 2>&1 && return 0
+    runpodctl pod delete "$POD_ID" >/dev/null 2>&1 && return 0
+  fi
+  if [ -n "${RUNPOD_API_KEY:-}" ] && command -v python3 >/dev/null 2>&1; then
+    python3 - "$POD_ID" <<'PY' >/dev/null 2>&1 && return 0
+import os, sys, urllib.parse, urllib.request
+pod_id = sys.argv[1]
+token = os.environ.get("RUNPOD_API_KEY", "").strip()
+if not token:
+    sys.exit(1)
+url = f"https://api.runpod.io/v2/pods/{urllib.parse.quote(pod_id, safe='')}"
+req = urllib.request.Request(url, method="DELETE", headers={"Authorization": f"Bearer {token}"})
+with urllib.request.urlopen(req, timeout=15) as resp:
+    sys.exit(0 if 200 <= resp.status < 300 else 1)
+PY
+  fi
+  if command -v runpodctl >/dev/null 2>&1; then
+    runpodctl stop pod "$POD_ID" >/dev/null 2>&1 && return 0
+  fi
+  return 1
+}
+
+ABSENT=0
+while true; do
+  sleep 30
+  if pgrep -f 'sshd(-session)?:.*@(notty|pts)' >/dev/null 2>&1; then
+    ABSENT=0
+  else
+    ABSENT=$((ABSENT + 30))
+    if [ "$ABSENT" -ge "$LIMIT" ]; then
+      if terminate_self; then
+        exit 0
+      fi
+    fi
+  fi
+done
+OMARCHY_WD
+chmod 700 /workspace/omarchy-cloud/remote-watchdog.sh
+pkill -f '/workspace/omarchy-cloud/remote-watchdog.sh' 2>/dev/null || true
+nohup /workspace/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SECONDS}" "${OMARCHY_CLOUD_POD_ID}" >/dev/null 2>&1 < /dev/null &
+"""
+
         exports = "\n".join(f"export {k}={shlex.quote(v)}" for k, v in env_vars.items())
-        full_script = f"#!/usr/bin/env bash\nset -euo pipefail\n{exports}\n{bootstrap_script}\n"
+        full_script = f"#!/usr/bin/env bash\nset -euo pipefail\n{exports}\n{remote_watchdog}\n{bootstrap_script}\n"
 
         if on_progress:
             on_progress("downloading", 0.25, "Bootstrapping runtime and downloading weights")
