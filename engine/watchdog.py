@@ -76,6 +76,9 @@ class IdleWatchdogProxy:
         "/health",
         "/sdcpp/v1/models/status",
     )
+    DEFAULT_MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB
+    DEFAULT_CLIENT_READ_TIMEOUT_S = 30.0
+    DEFAULT_UPSTREAM_INACTIVITY_TIMEOUT_S = 300.0
 
     def __init__(
         self,
@@ -91,6 +94,9 @@ class IdleWatchdogProxy:
         poll_interval_s: float = 1.0,
         local_api_key: str = "",
         remote_api_key: str = "",
+        max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES,
+        client_read_timeout_s: float = DEFAULT_CLIENT_READ_TIMEOUT_S,
+        upstream_inactivity_timeout_s: float | None = None,
     ) -> None:
         self.listen_port = listen_port
         self.target_port = target_port
@@ -104,6 +110,15 @@ class IdleWatchdogProxy:
         self.poll_interval_s = poll_interval_s
         self._local_key = local_api_key or ""
         self._remote_key = remote_api_key or ""
+        self.max_request_body_bytes = max(1, int(max_request_body_bytes))
+        self.client_read_timeout_s = max(0.05, float(client_read_timeout_s))
+        if upstream_inactivity_timeout_s is not None:
+            self.upstream_inactivity_timeout_s = max(0.05, float(upstream_inactivity_timeout_s))
+        else:
+            self.upstream_inactivity_timeout_s = min(
+                self.DEFAULT_UPSTREAM_INACTIVITY_TIMEOUT_S,
+                max(5.0, self.idle_timeout_s),
+            )
 
         self._lock = threading.Lock()
         self._last_activity = _boottime()
@@ -204,42 +219,88 @@ class IdleWatchdogProxy:
 
         class _ForwardingHandler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = proxy.client_read_timeout_s
 
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
                 return
 
-            def _read_chunked_body(self) -> bytes | None:
+            def _set_remaining_read_timeout(self, deadline: float) -> bool:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self.connection.settimeout(remaining)
+                return True
+
+            def _read_exact_bounded(self, length: int, deadline: float) -> tuple[bytes | None, int]:
+                """Read exactly `length` bytes before `deadline`; return (data, 0) or (None, http_error_code)."""
+                if length > proxy.max_request_body_bytes:
+                    return None, 413
                 chunks: list[bytes] = []
+                remaining = length
+                while remaining > 0:
+                    if not self._set_remaining_read_timeout(deadline):
+                        return None, 408
+                    try:
+                        piece = self.rfile.read(min(65536, remaining))
+                    except TimeoutError:
+                        return None, 408
+                    if not piece:
+                        return None, 400
+                    chunks.append(piece)
+                    remaining -= len(piece)
+                return b"".join(chunks), 0
+
+            def _read_chunked_body(self, deadline: float) -> tuple[bytes | None, int]:
+                chunks: list[bytes] = []
+                total_bytes = 0
+                trailer_bytes = 0
                 while True:
-                    line = self.rfile.readline(65536)
+                    if not self._set_remaining_read_timeout(deadline):
+                        return None, 408
+                    try:
+                        line = self.rfile.readline(65536)
+                    except TimeoutError:
+                        return None, 408
                     if not line or not line.endswith(b"\n"):
-                        return None
+                        return None, 400
                     size_str = line.split(b";", 1)[0].strip()
                     try:
                         size = int(size_str, 16)
                     except ValueError:
-                        return None
+                        return None, 400
                     if size < 0:
-                        return None
+                        return None, 400
                     if size == 0:
-                        # Consume optional trailer lines until empty CRLF.
+                        # Consume optional trailer lines until empty CRLF (bounded to 64 KiB).
                         while True:
-                            trailer = self.rfile.readline(65536)
+                            if not self._set_remaining_read_timeout(deadline):
+                                return None, 408
+                            try:
+                                trailer = self.rfile.readline(65536)
+                            except TimeoutError:
+                                return None, 408
                             if not trailer or trailer in (b"\r\n", b"\n"):
                                 break
-                        return b"".join(chunks)
-                    data = self.rfile.read(size)
-                    if len(data) != size:
-                        return None
-                    crlf = self.rfile.read(2)
-                    if crlf != b"\r\n":
-                        return None
+                            trailer_bytes += len(trailer)
+                            if trailer_bytes > 65536:
+                                return None, 431
+                        return b"".join(chunks), 0
+                    if total_bytes + size > proxy.max_request_body_bytes:
+                        return None, 413
+                    data, err_code = self._read_exact_bounded(size, deadline)
+                    if err_code or data is None:
+                        return None, err_code or 400
+                    crlf, crlf_err = self._read_exact_bounded(2, deadline)
+                    if crlf_err or crlf != b"\r\n":
+                        return None, crlf_err or 400
                     chunks.append(data)
+                    total_bytes += size
 
             def _handle_any(self) -> None:
                 # Enforce single framed request per client connection; never leave an
                 # unparsed pipelined/keep-alive tail to be forwarded raw.
                 self.close_connection = True
+                read_deadline = time.monotonic() + proxy.client_read_timeout_s
 
                 # Reject ambiguous or duplicate framing headers (request-smuggling defense).
                 te_vals = self.headers.get_all("transfer-encoding") or []
@@ -257,9 +318,9 @@ class IdleWatchdogProxy:
                     if te_val != "chunked":
                         self.send_error(501, "Unsupported Transfer-Encoding")
                         return
-                    body = self._read_chunked_body()
-                    if body is None:
-                        self.send_error(400, "Malformed chunked request body")
+                    body, err_code = self._read_chunked_body(read_deadline)
+                    if err_code or body is None:
+                        self.send_error(err_code or 400, "Request body rejected")
                         return
                 elif cl_vals:
                     try:
@@ -270,9 +331,9 @@ class IdleWatchdogProxy:
                     if cl < 0:
                         self.send_error(400, "Negative Content-Length")
                         return
-                    body = self.rfile.read(cl) if cl > 0 else b""
-                    if len(body) != cl:
-                        self.send_error(400, "Incomplete request body")
+                    body, err_code = self._read_exact_bounded(cl, read_deadline)
+                    if err_code or body is None:
+                        self.send_error(err_code or 400, "Request body rejected")
                         return
 
                 is_health = self.command == "GET" and any(
@@ -303,12 +364,21 @@ class IdleWatchdogProxy:
 
                 upstream_path = proxy._rewrite_path(self.path)
                 conn: http.client.HTTPConnection | None = None
+                headers_sent = False
                 try:
-                    conn = http.client.HTTPConnection("127.0.0.1", proxy.target_port, timeout=None)
+                    # Per-operation inactivity timeout on upstream: healthy streams keep
+                    # resetting the socket read deadline on each chunk, while a stalled
+                    # upstream times out and releases _active_connections for idle shutdown.
+                    conn = http.client.HTTPConnection(
+                        "127.0.0.1",
+                        proxy.target_port,
+                        timeout=proxy.upstream_inactivity_timeout_s,
+                    )
                     conn.connect()
                     conn.request(self.command, upstream_path, body=body, headers=fwd_headers)
                     resp = conn.getresponse()
 
+                    self.connection.settimeout(proxy.client_read_timeout_s)
                     self.send_response(resp.status, resp.reason)
                     resp_conn_tokens = {
                         tok.strip().lower()
@@ -329,6 +399,7 @@ class IdleWatchdogProxy:
                         self.send_header("Transfer-Encoding", "chunked")
                     self.send_header("Connection", "close")
                     self.end_headers()
+                    headers_sent = True
 
                     if self.command != "HEAD" and resp.status not in (204, 304):
                         while True:
@@ -345,11 +416,18 @@ class IdleWatchdogProxy:
                         if use_chunked:
                             self.wfile.write(b"0\r\n\r\n")
                             self.wfile.flush()
+                except TimeoutError:
+                    if not headers_sent:
+                        try:
+                            self.send_error(504, "Upstream inactivity timeout")
+                        except OSError:
+                            pass
                 except (OSError, http.client.HTTPException):
-                    try:
-                        self.send_error(502, "Upstream unavailable")
-                    except OSError:
-                        pass
+                    if not headers_sent:
+                        try:
+                            self.send_error(502, "Upstream unavailable")
+                        except OSError:
+                            pass
                 finally:
                     if conn is not None:
                         try:
