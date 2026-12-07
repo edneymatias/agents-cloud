@@ -46,6 +46,16 @@ def _cache_root() -> Path:
     return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "omarchy"
 
 
+def _append_log(log_path: Path, text: str) -> None:
+    """Best-effort diagnostic log write; never abort provisioning or lose a created Pod ID."""
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as lf:
+            lf.write(text)
+    except OSError:
+        pass
+
+
 def key_file_path() -> Path:
     return _config_dir() / "runpod.key"
 
@@ -495,12 +505,10 @@ class RunPodDriver(CloudDriver):
             try:
                 found = self._find_pod_by_name(pod_name)
                 if found:
-                    with log_path.open("a", encoding="utf-8") as lf:
-                        lf.write(f"[reconcile #{attempt}] adopted pod {found} for {pod_name}\n")
+                    _append_log(log_path, f"[reconcile #{attempt}] adopted pod {found} for {pod_name}\n")
                     return found
             except DriverError as exc:
-                with log_path.open("a", encoding="utf-8") as lf:
-                    lf.write(f"[reconcile #{attempt}] GET /v2/pods failed: {exc}\n")
+                _append_log(log_path, f"[reconcile #{attempt}] GET /v2/pods failed: {exc}\n")
 
             if should_cancel and should_cancel():
                 break
@@ -562,10 +570,13 @@ class RunPodDriver(CloudDriver):
         if not tiers:
             tiers = ["COMMUNITY", "SECURE"]
 
-        with log_path.open("a", encoding="utf-8") as lf:
-            lf.write(f"\n=== Provisioning {recipe_id} on RunPod {gpu} ({gpu_id}) at {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+        _append_log(
+            log_path,
+            f"\n=== Provisioning {recipe_id} on RunPod {gpu} ({gpu_id}) at {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n",
+        )
 
         pod_id = ""
+        pod_name_created = ""
         chosen_tier = ""
         last_err = ""
         saw_capacity_failure = False
@@ -591,11 +602,11 @@ class RunPodDriver(CloudDriver):
             except DriverError as exc:
                 last_err = str(exc)
                 http_code = getattr(exc, "http_status", None)
-                with log_path.open("a", encoding="utf-8") as lf:
-                    lf.write(f"[{tier}] create failed (http={http_code}, name={pod_name}): {last_err}\n")
+                _append_log(log_path, f"[{tier}] create failed (http={http_code}, name={pod_name}): {last_err}\n")
                 # Ambiguous transport / gateway errors: check GET /v2/pods before doing anything else.
                 if http_code is None or http_code in (502, 503, 504):
                     pod_id = self._reconcile_ambiguous_create(pod_name, log_path, should_cancel=should_cancel)
+                    pod_name_created = pod_name
                     chosen_tier = tier
                     break
                 # Explicit HTTP response: only fall back to next tier for genuine capacity/stock exhaustion.
@@ -605,15 +616,15 @@ class RunPodDriver(CloudDriver):
                 raise DriverError(last_err, capacity=False, http_status=http_code) from exc
 
             if isinstance(created, dict) and created.get("id"):
+                # Immediately hand off to the post-creation cleanup guard with zero fallible ops in between.
                 pod_id = str(created["id"])
+                pod_name_created = pod_name
                 chosen_tier = tier
-                with log_path.open("a", encoding="utf-8") as lf:
-                    lf.write(f"[{tier}] created pod {pod_id} ({pod_name})\n")
                 break
 
-            with log_path.open("a", encoding="utf-8") as lf:
-                lf.write(f"[{tier}] unexpected 2xx create response without id ({pod_name}): {created}\n")
+            _append_log(log_path, f"[{tier}] unexpected 2xx create response without id ({pod_name}): {created}\n")
             pod_id = self._reconcile_ambiguous_create(pod_name, log_path, should_cancel=should_cancel)
+            pod_name_created = pod_name
             chosen_tier = tier
             break
 
@@ -625,15 +636,14 @@ class RunPodDriver(CloudDriver):
                 )
             raise DriverError(last_err or f"Failed to allocate RunPod {gpu}", capacity=False)
 
-        # Poll GET /v2/pods/{pod_id} until RUNNING + direct SSH ip:port assigned.
-        # Single ceiling PROVISION_POLL_TIMEOUT_S (600s) covers cold image pulls (RunPod v2
-        # reports status="RUNNING" before container boot completes); SSH_READY_TIMEOUT_S (90s)
-        # starts once ssh.direct appears.
+        # Keep cleanup / uncertain_session_id tracking active from the moment pod_id exists
+        # all the way through returning the SessionHandle.
         poll_start = time.monotonic()
         deadline = poll_start + PROVISION_POLL_TIMEOUT_S
         ssh_endpoint: tuple[str, int, str] | None = None
         last_logged_state: str | None = None
         try:
+            _append_log(log_path, f"[{chosen_tier}] created pod {pod_id} ({pod_name_created})\n")
             while time.monotonic() < deadline:
                 if should_cancel and should_cancel():
                     raise DriverError("Allocation cancelled.", cancelled=True, capacity=False)
@@ -641,16 +651,17 @@ class RunPodDriver(CloudDriver):
                 state = str(pod.get("status") or "").upper() if isinstance(pod, dict) else ""
                 elapsed = int(time.monotonic() - poll_start)
                 if state != last_logged_state:
-                    with log_path.open("a", encoding="utf-8") as lf:
-                        lf.write(f"[+{elapsed}s] {last_logged_state or 'NONE'} -> {state or 'UNKNOWN'}\n")
+                    _append_log(log_path, f"[+{elapsed}s] {last_logged_state or 'NONE'} -> {state or 'UNKNOWN'}\n")
                     last_logged_state = state
                 if state in ("ERROR", "EXITED", "TERMINATED"):
                     raise DriverError(f"RunPod pod {pod_id} entered terminal state {state}", capacity=False)
                 if state == "RUNNING":
                     ssh_endpoint = self._extract_direct_ssh(pod)
                     if ssh_endpoint is not None:
-                        with log_path.open("a", encoding="utf-8") as lf:
-                            lf.write(f"[+{elapsed}s] ssh.direct ready: {ssh_endpoint[2]}@{ssh_endpoint[0]}:{ssh_endpoint[1]}\n")
+                        _append_log(
+                            log_path,
+                            f"[+{elapsed}s] ssh.direct ready: {ssh_endpoint[2]}@{ssh_endpoint[0]}:{ssh_endpoint[1]}\n",
+                        )
                         break
                 if on_progress:
                     stage = "container/SSH" if state == "RUNNING" else (state or "STARTING")
@@ -687,6 +698,37 @@ class RunPodDriver(CloudDriver):
                     f"RunPod pod {pod_id} SSH port {ssh_host}:{ssh_port} did not accept connections within {SSH_READY_TIMEOUT_S}s",
                     capacity=False,
                 )
+
+            self._clear_known_host(ssh_host, ssh_port)
+            _append_log(log_path, f"Pod {pod_id} RUNNING at {ssh_user}@{ssh_host}:{ssh_port} ({chosen_tier})\n")
+
+            actual_rate: float | None = None
+            if entry:
+                cand_rate = entry.get("community_price") if chosen_tier == "COMMUNITY" else entry.get("secure_price")
+                if isinstance(cand_rate, (int, float)) and float(cand_rate) > 0:
+                    actual_rate = round(float(cand_rate), 2)
+
+            meta: dict[str, Any] = {
+                "ssh_host": ssh_host,
+                "ssh_port": ssh_port,
+                "ssh_user": ssh_user,
+                "cloud": chosen_tier,
+                "gpu_id": gpu_id,
+            }
+            if actual_rate is not None:
+                meta["cost_rate"] = actual_rate
+
+            return SessionHandle(
+                provider=self.id,
+                session_id=pod_id,
+                gpu=gpu,
+                recipe_id=recipe_id,
+                remote_port=0,
+                local_port=0,
+                started_ms=int(time.time() * 1000),
+                log_path=str(log_path),
+                meta=meta,
+            )
         except Exception as exc:
             # Partial-failure / cancellation safety: always terminate the created Pod so it never leaks billing.
             was_cancelled = bool(getattr(exc, "cancelled", False))
@@ -702,43 +744,10 @@ class RunPodDriver(CloudDriver):
             )
             try:
                 self.stop(pod_id)
-            except DriverError:
+            except Exception:
                 err.uncertain_session_id = pod_id
                 err.capacity = False
             raise err from exc
-
-        self._clear_known_host(ssh_host, ssh_port)
-
-        with log_path.open("a", encoding="utf-8") as lf:
-            lf.write(f"Pod {pod_id} RUNNING at {ssh_user}@{ssh_host}:{ssh_port} ({chosen_tier})\n")
-
-        actual_rate: float | None = None
-        if entry:
-            cand_rate = entry.get("community_price") if chosen_tier == "COMMUNITY" else entry.get("secure_price")
-            if isinstance(cand_rate, (int, float)) and float(cand_rate) > 0:
-                actual_rate = round(float(cand_rate), 2)
-
-        meta: dict[str, Any] = {
-            "ssh_host": ssh_host,
-            "ssh_port": ssh_port,
-            "ssh_user": ssh_user,
-            "cloud": chosen_tier,
-            "gpu_id": gpu_id,
-        }
-        if actual_rate is not None:
-            meta["cost_rate"] = actual_rate
-
-        return SessionHandle(
-            provider=self.id,
-            session_id=pod_id,
-            gpu=gpu,
-            recipe_id=recipe_id,
-            remote_port=0,
-            local_port=0,
-            started_ms=int(time.time() * 1000),
-            log_path=str(log_path),
-            meta=meta,
-        )
 
     def _session_ssh(self, session: SessionHandle) -> tuple[str, int, str]:
         host = str((session.meta or {}).get("ssh_host") or "").strip()

@@ -444,14 +444,23 @@ class ColabDriver(CloudDriver):
         if not ok:
             raise DriverError(reason)
 
-        self.log_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
         log_path = self.log_dir / f"{recipe_id}.log"
         session_name = f"omarchy-{recipe_id}-{int(time.time())}"
         last_error = ""
         attempts = len(self.retry_delays) + 1
 
-        with log_path.open("a", encoding="utf-8") as lf:
-            lf.write(f"\n=== Provisioning {recipe_id} on Colab {gpu} at {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+        def _append_log(msg: str) -> None:
+            try:
+                with log_path.open("a", encoding="utf-8") as lf:
+                    lf.write(msg)
+            except OSError:
+                pass
+
+        _append_log(f"\n=== Provisioning {recipe_id} on Colab {gpu} at {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
 
         uncertain_session = False
         cancelled = False
@@ -472,8 +481,7 @@ class ColabDriver(CloudDriver):
             except DriverError as exc:
                 uncertain_session = True
                 last_error = str(exc)
-                with log_path.open("a", encoding="utf-8") as lf:
-                    lf.write(f"[attempt {attempt + 1}/{attempts}] {last_error}\n")
+                _append_log(f"[attempt {attempt + 1}/{attempts}] {last_error}\n")
                 if attempt < len(self.retry_delays):
                     if self._interruptible_sleep(self.retry_delays[attempt], should_cancel):
                         cancelled = True
@@ -481,12 +489,12 @@ class ColabDriver(CloudDriver):
                     continue
                 break
 
-            with log_path.open("a", encoding="utf-8") as lf:
-                lf.write(f"[attempt {attempt + 1}/{attempts}] rc={proc.returncode}\n")
-                if proc.stdout:
-                    lf.write(proc.stdout + "\n")
-                if proc.stderr:
-                    lf.write(proc.stderr + "\n")
+            log_chunk = f"[attempt {attempt + 1}/{attempts}] rc={proc.returncode}\n"
+            if proc.stdout:
+                log_chunk += proc.stdout + "\n"
+            if proc.stderr:
+                log_chunk += proc.stderr + "\n"
+            _append_log(log_chunk)
 
             if proc.returncode == 0:
                 combined = (proc.stdout or "").strip()
@@ -520,7 +528,7 @@ class ColabDriver(CloudDriver):
         if uncertain_session:
             try:
                 self.stop(session_name)
-            except DriverError:
+            except Exception:
                 err.uncertain_session_id = session_name
                 err.capacity = False
         raise err
