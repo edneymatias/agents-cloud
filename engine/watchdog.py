@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import os
 import socket
 import subprocess
@@ -71,6 +72,8 @@ class IdleWatchdogProxy:
         on_tick: Callable[[], None] | None = None,
         hold_dir: Path | None = None,
         poll_interval_s: float = 1.0,
+        local_api_key: str = "",
+        remote_api_key: str = "",
     ) -> None:
         self.listen_port = listen_port
         self.target_port = target_port
@@ -82,6 +85,8 @@ class IdleWatchdogProxy:
         self.on_tick = on_tick
         self.hold_dir = hold_dir
         self.poll_interval_s = poll_interval_s
+        self._local_key_bytes = local_api_key.encode("utf-8") if local_api_key else b""
+        self._remote_key_bytes = remote_api_key.encode("utf-8") if remote_api_key else b""
 
         self._lock = threading.Lock()
         self._last_activity = _boottime()
@@ -192,6 +197,52 @@ class IdleWatchdogProxy:
                 break
             threading.Thread(target=self._handle_client, args=(client,), daemon=True).start()
 
+    def _rewrite_http_head(self, raw: bytes) -> bytes | None:
+        """Swap local shared API key -> ephemeral remote session key and force Connection: close.
+
+        Returns None if the request header block is incomplete/oversized (so caller rejects safely
+        without ever leaking the shared local credential upstream).
+        """
+        if not self._local_key_bytes or not self._remote_key_bytes:
+            return raw
+        head, sep, rest = raw.partition(b"\r\n\r\n")
+        if not sep:
+            return None
+        lines = head.split(b"\r\n")
+        if not lines:
+            return None
+        req_line = lines[0]
+        if self._local_key_bytes in req_line:
+            req_line = req_line.replace(self._local_key_bytes, self._remote_key_bytes)
+        out_lines: list[bytes] = [req_line]
+        for line in lines[1:]:
+            if b":" not in line:
+                out_lines.append(line.replace(self._local_key_bytes, self._remote_key_bytes))
+                continue
+            name, _colon, value = line.partition(b":")
+            hname = name.strip().lower()
+            if hname in (b"connection", b"proxy-connection"):
+                continue
+            if hname == b"authorization":
+                val = value.strip()
+                scheme, sp, cred = val.partition(b" ")
+                if sp and scheme.lower() == b"bearer" and hmac.compare_digest(cred.strip(), self._local_key_bytes):
+                    out_lines.append(b"Authorization: Bearer " + self._remote_key_bytes)
+                elif self._local_key_bytes in val:
+                    out_lines.append(name + b": " + val.replace(self._local_key_bytes, self._remote_key_bytes))
+                else:
+                    out_lines.append(line)
+            elif hname in (b"x-api-key", b"api-key") and hmac.compare_digest(value.strip(), self._local_key_bytes):
+                out_lines.append(name + b": " + self._remote_key_bytes)
+            elif self._local_key_bytes in line:
+                out_lines.append(line.replace(self._local_key_bytes, self._remote_key_bytes))
+            else:
+                out_lines.append(line)
+        # Force single-request-per-connection so HTTP/1.1 keep-alive never sends a second
+        # un-rewritten request containing the shared local key down the raw TCP pipe.
+        out_lines.append(b"Connection: close")
+        return b"\r\n".join(out_lines) + sep + rest
+
     def _handle_client(self, client: socket.socket) -> None:
         upstream: socket.socket | None = None
         counted = False
@@ -200,6 +251,20 @@ class IdleWatchdogProxy:
             first_chunk = client.recv(65536)
             if not first_chunk:
                 return
+            if self._local_key_bytes and self._remote_key_bytes:
+                while b"\r\n\r\n" not in first_chunk and len(first_chunk) < 65536:
+                    more = client.recv(65536 - len(first_chunk))
+                    if not more:
+                        break
+                    first_chunk += more
+                rewritten = self._rewrite_http_head(first_chunk)
+                if rewritten is None:
+                    try:
+                        client.sendall(b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                    except OSError:
+                        pass
+                    return
+                first_chunk = rewritten
 
             is_health = any(first_chunk.startswith(prefix) for prefix in self.HEALTH_PREFIXES)
             if not is_health:

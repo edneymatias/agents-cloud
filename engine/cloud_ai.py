@@ -911,7 +911,10 @@ def cmd_use(args: argparse.Namespace) -> int:
     tunnel = None
     wd_proc = None
     try:
-        _, api_key = ensure_api_key()
+        # Keep the shared local credential strictly on this machine; mint a fresh
+        # ephemeral token scoped solely to this remote GPU session.
+        ensure_api_key()
+        remote_api_key = secrets.token_hex(24)
         session, driver, provider_id, gpu = _allocate_with_wait(
             targets=targets,
             rid=rid,
@@ -935,7 +938,7 @@ def cmd_use(args: argparse.Namespace) -> int:
 
         bootstrap_recipe = dict(recipe)
         bootstrap_recipe["_idle_stop_minutes"] = idle_mins
-        driver.bootstrap(session, runtime, bootstrap_recipe, api_key=api_key, on_progress=on_progress)
+        driver.bootstrap(session, runtime, bootstrap_recipe, api_key=remote_api_key, on_progress=on_progress)
         if _is_cancelled():
             raise _SessionCancelled("Stop requested during bootstrap.")
 
@@ -946,7 +949,8 @@ def cmd_use(args: argparse.Namespace) -> int:
         if _is_cancelled():
             raise _SessionCancelled("Stop requested during tunnel setup.")
 
-        # Spawn watchdog process in background to keep local_port active and auto-stop on idle.
+        # Spawn watchdog process in background to translate local -> session credentials,
+        # keep local_port active, and auto-stop on idle (passing session key via stdin pipe, never argv/env).
         wd_proc = subprocess.Popen(
             [
                 sys.executable,
@@ -959,11 +963,19 @@ def cmd_use(args: argparse.Namespace) -> int:
                 str(internal_port),
                 "--idle-stop-minutes",
                 str(idle_mins),
+                "--remote-key-stdin",
             ],
+            stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        if wd_proc.stdin is not None:
+            try:
+                wd_proc.stdin.write((remote_api_key + "\n").encode("utf-8"))
+                wd_proc.stdin.flush()
+            finally:
+                wd_proc.stdin.close()
 
         status = _update_model_entry(
             status,
@@ -1523,6 +1535,11 @@ def cmd_watchdog(args: argparse.Namespace) -> int:
                 image=provider_icon,
             )
 
+    remote_api_key = ""
+    if getattr(args, "remote_key_stdin", False):
+        remote_api_key = sys.stdin.readline().strip()
+    _, local_api_key = ensure_api_key()
+
     proxy = IdleWatchdogProxy(
         listen_port=args.listen_port,
         target_port=args.target_port,
@@ -1532,6 +1549,8 @@ def cmd_watchdog(args: argparse.Namespace) -> int:
         on_warn=handle_warn,
         on_tick=keep_bridge_synced,
         hold_dir=hold_dir,
+        local_api_key=local_api_key if remote_api_key else "",
+        remote_api_key=remote_api_key,
     )
 
     def _sigterm(_signum: int, _frame: Any) -> None:
@@ -1619,6 +1638,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wd.add_argument("--listen-port", type=int, required=True)
     p_wd.add_argument("--target-port", type=int, required=True)
     p_wd.add_argument("--idle-stop-minutes", type=int, default=15)
+    p_wd.add_argument("--remote-key-stdin", action="store_true")
     p_wd.set_defaults(func=cmd_watchdog)
 
     return parser
