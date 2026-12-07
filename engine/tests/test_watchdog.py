@@ -176,6 +176,101 @@ class TestWatchdog(unittest.TestCase):
         self.assertIn(b"Connection: close", raw_up)
         self.assertNotIn(b"Connection: keep-alive", raw_up)
 
+    def test_pipelined_second_request_never_leaks_local_key_and_smuggling_rejected(self) -> None:
+        received: list[bytes] = []
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        up_port = int(srv.getsockname()[1])
+
+        def serve_up() -> None:
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    break
+                with conn:
+                    conn.settimeout(1.0)
+                    chunks: list[bytes] = []
+                    try:
+                        while True:
+                            data = conn.recv(8192)
+                            if not data:
+                                break
+                            chunks.append(data)
+                            if b"{}" in b"".join(chunks):
+                                break
+                    except OSError:
+                        pass
+                    raw = b"".join(chunks)
+                    if raw:
+                        received.append(raw)
+                        conn.sendall(
+                            b"HTTP/1.1 200 OK\r\n"
+                            b"Transfer-Encoding: chunked\r\n"
+                            b"Content-Type: text/event-stream\r\n\r\n"
+                            b"7\r\ndata: 1\r\n"
+                            b"7\r\ndata: 2\r\n"
+                            b"0\r\n\r\n"
+                        )
+
+        threading.Thread(target=serve_up, daemon=True).start()
+
+        proxy = IdleWatchdogProxy(
+            listen_port=0,
+            target_port=up_port,
+            recipe_name="Inkling 2 Mini",
+            idle_timeout_s=30.0,
+            local_api_key="shared_local_secret_999",
+            remote_api_key="ephemeral_session_tok_abc",
+            poll_interval_s=0.1,
+        )
+        try:
+            port = proxy.start()
+            # Send TWO pipelined HTTP requests in the same TCP write, both carrying the shared local key.
+            pipelined = (
+                b"POST /v1/chat/completions HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Connection: keep-alive\r\n"
+                b"Authorization: Bearer shared_local_secret_999\r\n"
+                b"Content-Length: 2\r\n\r\n{}"
+                b"POST /v1/chat/completions HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Authorization: Bearer shared_local_secret_999\r\n"
+                b"Content-Length: 2\r\n\r\n{}"
+            )
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as cli:
+                cli.sendall(pipelined)
+                resp = b""
+                while True:
+                    part = cli.recv(4096)
+                    if not part:
+                        break
+                    resp += part
+            self.assertIn(b"200 OK", resp)
+            self.assertIn(b"data: 1", resp)
+            self.assertIn(b"data: 2", resp)
+
+            # Ambiguous framing (Transfer-Encoding + Content-Length) must be rejected with 400 without hitting upstream.
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as cli:
+                cli.sendall(
+                    b"POST /v1/chat/completions HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"Content-Length: 2\r\n"
+                    b"Authorization: Bearer shared_local_secret_999\r\n\r\n0\r\n\r\n"
+                )
+                bad_resp = cli.recv(4096)
+            self.assertIn(b"400", bad_resp)
+        finally:
+            proxy.stop()
+            srv.close()
+
+        self.assertEqual(len(received), 1)
+        self.assertNotIn(b"shared_local_secret_999", received[0])
+        self.assertIn(b"ephemeral_session_tok_abc", received[0])
+
 
 if __name__ == "__main__":
     unittest.main()
