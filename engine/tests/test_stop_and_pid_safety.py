@@ -623,6 +623,80 @@ class TestStopAndPidSafety(unittest.TestCase):
         self.assertEqual(st["models"]["inkling-2-mini-runpod"]["unit"], "inactive")
         self.assertNotIn(token, st.get("unconfirmed_sessions") or {})
 
+    def test_cmd_use_sends_ephemeral_remote_key_never_shared_local_key(self) -> None:
+        import io
+        from engine.providers.base import SessionHandle, TunnelHandle
+        from engine.state import ensure_api_key
+
+        _, shared_local_key = ensure_api_key()
+        seen_bootstrap_keys: list[str] = []
+        stdin_chunks: list[bytes] = []
+
+        class _CaptureStdin:
+            def write(self, data: bytes) -> int:
+                stdin_chunks.append(data)
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        fake_wd = mock.Mock(pid=54321)
+        fake_wd.stdin = _CaptureStdin()
+        seen_wd_argv: list[str] = []
+
+        fake_drv = mock.Mock()
+        fake_drv.check_availability.return_value = True
+        fake_drv.provision.return_value = SessionHandle(
+            provider="runpod",
+            session_id="pod_ephem_1",
+            gpu="A40",
+            recipe_id="inkling-2-mini-runpod",
+            remote_port=8888,
+            local_port=8888,
+            log_path="/tmp/test.log",
+        )
+        fake_drv.bootstrap.side_effect = lambda _s, _rt, _r, api_key, on_progress=None: seen_bootstrap_keys.append(api_key)
+        fake_drv.open_tunnel.return_value = TunnelHandle(local_port=40123, remote_port=8888, pid=54320)
+
+        def fake_popen(argv, **kwargs):
+            seen_wd_argv.extend(argv)
+            return fake_wd
+
+        orig_alloc = cloud_ai._allocate_with_wait
+        args = mock.Mock(
+            recipe="inkling-2-mini-runpod",
+            provider="runpod",
+            detach=False,
+            idle_stop_minutes=15,
+            wait_for_gpu=60,
+        )
+        with (
+            mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv),
+            mock.patch.object(
+                cloud_ai,
+                "_allocate_with_wait",
+                wraps=lambda *a, **kw: orig_alloc(*a, **{**kw, "driver_getter": lambda _p: fake_drv}),
+            ),
+            mock.patch.object(cloud_ai, "_load_live_pricing", return_value={}),
+            mock.patch.object(cloud_ai, "_refresh_list", return_value=[]),
+            mock.patch.object(cloud_ai, "_notify"),
+            mock.patch.object(cloud_ai.subprocess, "Popen", side_effect=fake_popen),
+        ):
+            rc = cloud_ai.cmd_use(args)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(seen_bootstrap_keys), 1)
+        remote_key = seen_bootstrap_keys[0]
+        self.assertTrue(len(remote_key) >= 32)
+        self.assertNotEqual(remote_key, shared_local_key)
+        self.assertNotIn(remote_key, seen_wd_argv)
+        self.assertNotIn(shared_local_key, seen_wd_argv)
+        self.assertIn("--remote-key-stdin", seen_wd_argv)
+        self.assertEqual(b"".join(stdin_chunks).decode("utf-8").strip(), remote_key)
+
 
 if __name__ == "__main__":
     unittest.main()

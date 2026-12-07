@@ -123,6 +123,59 @@ class TestWatchdog(unittest.TestCase):
                 proxy.stop()
                 upstream.close()
 
+    def test_proxy_swaps_shared_local_key_for_ephemeral_remote_key_and_forces_close(self) -> None:
+        received: list[bytes] = []
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        up_port = int(srv.getsockname()[1])
+
+        def accept_one() -> None:
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    data = conn.recv(8192)
+                    received.append(data)
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
+            except OSError:
+                pass
+
+        threading.Thread(target=accept_one, daemon=True).start()
+
+        proxy = IdleWatchdogProxy(
+            listen_port=0,
+            target_port=up_port,
+            recipe_name="Inkling 2 Mini",
+            idle_timeout_s=30.0,
+            local_api_key="shared_local_secret_999",
+            remote_api_key="ephemeral_session_tok_abc",
+            poll_interval_s=0.1,
+        )
+        try:
+            port = proxy.start()
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as cli:
+                cli.sendall(
+                    b"POST /v1/chat/completions HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Connection: keep-alive\r\n"
+                    b"Authorization: Bearer shared_local_secret_999\r\n"
+                    b"Content-Length: 2\r\n"
+                    b"\r\n{}"
+                )
+                resp = cli.recv(4096)
+                self.assertIn(b"200 OK", resp)
+        finally:
+            proxy.stop()
+            srv.close()
+
+        self.assertEqual(len(received), 1)
+        raw_up = received[0]
+        self.assertIn(b"Authorization: Bearer ephemeral_session_tok_abc", raw_up)
+        self.assertNotIn(b"shared_local_secret_999", raw_up)
+        self.assertIn(b"Connection: close", raw_up)
+        self.assertNotIn(b"Connection: keep-alive", raw_up)
+
 
 if __name__ == "__main__":
     unittest.main()
