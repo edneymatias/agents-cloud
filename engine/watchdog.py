@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hmac
+import http.client
+import http.server
 import os
 import socket
 import subprocess
@@ -10,6 +12,21 @@ import threading
 import time
 from pathlib import Path
 from typing import Callable
+
+
+_HOP_BY_HOP_HEADERS = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
 
 
 def _boottime() -> float:
@@ -55,9 +72,9 @@ class IdleWatchdogProxy:
     - Sends a desktop warning notification `warn_before_s` seconds before invoking `on_idle`.
     """
 
-    HEALTH_PREFIXES = (
-        b"GET /health",
-        b"GET /sdcpp/v1/models/status",
+    HEALTH_PATHS = (
+        "/health",
+        "/sdcpp/v1/models/status",
     )
 
     def __init__(
@@ -85,16 +102,16 @@ class IdleWatchdogProxy:
         self.on_tick = on_tick
         self.hold_dir = hold_dir
         self.poll_interval_s = poll_interval_s
-        self._local_key_bytes = local_api_key.encode("utf-8") if local_api_key else b""
-        self._remote_key_bytes = remote_api_key.encode("utf-8") if remote_api_key else b""
+        self._local_key = local_api_key or ""
+        self._remote_key = remote_api_key or ""
 
         self._lock = threading.Lock()
         self._last_activity = _boottime()
         self._active_connections = 0
         self._warned = False
         self._stop_event = threading.Event()
-        self._server_sock: socket.socket | None = None
-        self._accept_thread: threading.Thread | None = None
+        self._httpd: http.server.ThreadingHTTPServer | None = None
+        self._serve_thread: threading.Thread | None = None
         self._watch_thread: threading.Thread | None = None
         self.bound_port: int = listen_port
         self.triggered_idle: bool = False
@@ -159,161 +176,234 @@ class IdleWatchdogProxy:
                     pass
         return alive_hold
 
-    def start(self) -> int:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("127.0.0.1", self.listen_port))
-        sock.listen(64)
-        sock.settimeout(0.5)
-        self._server_sock = sock
-        self.bound_port = int(sock.getsockname()[1])
+    def _rewrite_value(self, header_name: str, value: str) -> str:
+        if not self._local_key or not self._remote_key:
+            return value
+        hname = header_name.strip().lower()
+        if hname == "authorization":
+            val = value.strip()
+            scheme, sp, cred = val.partition(" ")
+            if sp and scheme.lower() == "bearer" and hmac.compare_digest(cred.strip(), self._local_key):
+                return f"Bearer {self._remote_key}"
+            if self._local_key in val:
+                return val.replace(self._local_key, self._remote_key)
+            return value
+        if hname in ("x-api-key", "api-key") and hmac.compare_digest(value.strip(), self._local_key):
+            return self._remote_key
+        if self._local_key in value:
+            return value.replace(self._local_key, self._remote_key)
+        return value
 
-        self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
+    def _rewrite_path(self, path: str) -> str:
+        if self._local_key and self._remote_key and self._local_key in path:
+            return path.replace(self._local_key, self._remote_key)
+        return path
+
+    def _build_handler(self) -> type[http.server.BaseHTTPRequestHandler]:
+        proxy = self
+
+        class _ForwardingHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def _read_chunked_body(self) -> bytes | None:
+                chunks: list[bytes] = []
+                while True:
+                    line = self.rfile.readline(65536)
+                    if not line or not line.endswith(b"\n"):
+                        return None
+                    size_str = line.split(b";", 1)[0].strip()
+                    try:
+                        size = int(size_str, 16)
+                    except ValueError:
+                        return None
+                    if size < 0:
+                        return None
+                    if size == 0:
+                        # Consume optional trailer lines until empty CRLF.
+                        while True:
+                            trailer = self.rfile.readline(65536)
+                            if not trailer or trailer in (b"\r\n", b"\n"):
+                                break
+                        return b"".join(chunks)
+                    data = self.rfile.read(size)
+                    if len(data) != size:
+                        return None
+                    crlf = self.rfile.read(2)
+                    if crlf != b"\r\n":
+                        return None
+                    chunks.append(data)
+
+            def _handle_any(self) -> None:
+                # Enforce single framed request per client connection; never leave an
+                # unparsed pipelined/keep-alive tail to be forwarded raw.
+                self.close_connection = True
+
+                # Reject ambiguous or duplicate framing headers (request-smuggling defense).
+                te_vals = self.headers.get_all("transfer-encoding") or []
+                cl_vals = self.headers.get_all("content-length") or []
+                if te_vals and cl_vals:
+                    self.send_error(400, "Ambiguous framing headers")
+                    return
+                if len(te_vals) > 1 or len(cl_vals) > 1:
+                    self.send_error(400, "Duplicate framing headers")
+                    return
+
+                body: bytes | None = None
+                if te_vals:
+                    te_val = str(te_vals[0]).strip().lower()
+                    if te_val != "chunked":
+                        self.send_error(501, "Unsupported Transfer-Encoding")
+                        return
+                    body = self._read_chunked_body()
+                    if body is None:
+                        self.send_error(400, "Malformed chunked request body")
+                        return
+                elif cl_vals:
+                    try:
+                        cl = int(str(cl_vals[0]).strip())
+                    except ValueError:
+                        self.send_error(400, "Invalid Content-Length")
+                        return
+                    if cl < 0:
+                        self.send_error(400, "Negative Content-Length")
+                        return
+                    body = self.rfile.read(cl) if cl > 0 else b""
+                    if len(body) != cl:
+                        self.send_error(400, "Incomplete request body")
+                        return
+
+                is_health = self.command == "GET" and any(
+                    self.path.startswith(prefix) for prefix in proxy.HEALTH_PATHS
+                )
+                counted = False
+                if not is_health:
+                    proxy.touch()
+                    with proxy._lock:
+                        proxy._active_connections += 1
+                        counted = True
+
+                # Build sanitized per-request upstream headers.
+                conn_tokens = {
+                    tok.strip().lower()
+                    for tok in str(self.headers.get("Connection", "")).split(",")
+                    if tok.strip()
+                }
+                fwd_headers: dict[str, str] = {}
+                for k, v in self.headers.items():
+                    kl = k.lower()
+                    if kl in _HOP_BY_HOP_HEADERS or kl in conn_tokens or kl in ("content-length", "expect"):
+                        continue
+                    fwd_headers[k] = proxy._rewrite_value(k, v)
+                fwd_headers["Connection"] = "close"
+                if body is not None:
+                    fwd_headers["Content-Length"] = str(len(body))
+
+                upstream_path = proxy._rewrite_path(self.path)
+                conn: http.client.HTTPConnection | None = None
+                try:
+                    conn = http.client.HTTPConnection("127.0.0.1", proxy.target_port, timeout=None)
+                    conn.connect()
+                    conn.request(self.command, upstream_path, body=body, headers=fwd_headers)
+                    resp = conn.getresponse()
+
+                    self.send_response(resp.status, resp.reason)
+                    resp_conn_tokens = {
+                        tok.strip().lower()
+                        for tok in str(resp.getheader("Connection", "") or "").split(",")
+                        if tok.strip()
+                    }
+                    upstream_cl = resp.getheader("Content-Length")
+                    for rk, rv in resp.getheaders():
+                        rkl = rk.lower()
+                        if rkl in _HOP_BY_HOP_HEADERS or rkl in resp_conn_tokens or rkl == "content-length":
+                            continue
+                        self.send_header(rk, rv)
+
+                    use_chunked = upstream_cl is None and self.command != "HEAD" and resp.status not in (204, 304)
+                    if upstream_cl is not None:
+                        self.send_header("Content-Length", upstream_cl)
+                    elif use_chunked:
+                        self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+
+                    if self.command != "HEAD" and resp.status not in (204, 304):
+                        while True:
+                            chunk = resp.read1(16384)
+                            if not chunk:
+                                break
+                            if not is_health:
+                                proxy.touch()
+                            if use_chunked:
+                                self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                            else:
+                                self.wfile.write(chunk)
+                            self.wfile.flush()
+                        if use_chunked:
+                            self.wfile.write(b"0\r\n\r\n")
+                            self.wfile.flush()
+                except (OSError, http.client.HTTPException):
+                    try:
+                        self.send_error(502, "Upstream unavailable")
+                    except OSError:
+                        pass
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                    if counted:
+                        with proxy._lock:
+                            proxy._active_connections = max(0, proxy._active_connections - 1)
+                        proxy.touch()
+
+            do_GET = _handle_any
+            do_POST = _handle_any
+            do_PUT = _handle_any
+            do_PATCH = _handle_any
+            do_DELETE = _handle_any
+            do_OPTIONS = _handle_any
+            do_HEAD = _handle_any
+
+        return _ForwardingHandler
+
+    def start(self) -> int:
+        class _ReusableServer(http.server.ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        httpd = _ReusableServer(("127.0.0.1", self.listen_port), self._build_handler())
+        httpd.timeout = 0.5
+        self._httpd = httpd
+        self.bound_port = int(httpd.server_address[1])
+
+        self._serve_thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
         self._watch_thread = threading.Thread(target=self._watch_loop, daemon=True)
-        self._accept_thread.start()
+        self._serve_thread.start()
         self._watch_thread.start()
         return self.bound_port
 
     def stop(self) -> None:
         self._stop_event.set()
-        if self._server_sock:
+        httpd = self._httpd
+        self._httpd = None
+        if httpd is not None:
             try:
-                self._server_sock.close()
+                httpd.shutdown()
+            except Exception:
+                pass
+            try:
+                httpd.server_close()
             except OSError:
                 pass
-            self._server_sock = None
 
     def wait(self) -> None:
         while not self._stop_event.is_set():
             self._stop_event.wait(0.5)
-
-    def _accept_loop(self) -> None:
-        while not self._stop_event.is_set() and self._server_sock:
-            try:
-                client, _ = self._server_sock.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            threading.Thread(target=self._handle_client, args=(client,), daemon=True).start()
-
-    def _rewrite_http_head(self, raw: bytes) -> bytes | None:
-        """Swap local shared API key -> ephemeral remote session key and force Connection: close.
-
-        Returns None if the request header block is incomplete/oversized (so caller rejects safely
-        without ever leaking the shared local credential upstream).
-        """
-        if not self._local_key_bytes or not self._remote_key_bytes:
-            return raw
-        head, sep, rest = raw.partition(b"\r\n\r\n")
-        if not sep:
-            return None
-        lines = head.split(b"\r\n")
-        if not lines:
-            return None
-        req_line = lines[0]
-        if self._local_key_bytes in req_line:
-            req_line = req_line.replace(self._local_key_bytes, self._remote_key_bytes)
-        out_lines: list[bytes] = [req_line]
-        for line in lines[1:]:
-            if b":" not in line:
-                out_lines.append(line.replace(self._local_key_bytes, self._remote_key_bytes))
-                continue
-            name, _colon, value = line.partition(b":")
-            hname = name.strip().lower()
-            if hname in (b"connection", b"proxy-connection"):
-                continue
-            if hname == b"authorization":
-                val = value.strip()
-                scheme, sp, cred = val.partition(b" ")
-                if sp and scheme.lower() == b"bearer" and hmac.compare_digest(cred.strip(), self._local_key_bytes):
-                    out_lines.append(b"Authorization: Bearer " + self._remote_key_bytes)
-                elif self._local_key_bytes in val:
-                    out_lines.append(name + b": " + val.replace(self._local_key_bytes, self._remote_key_bytes))
-                else:
-                    out_lines.append(line)
-            elif hname in (b"x-api-key", b"api-key") and hmac.compare_digest(value.strip(), self._local_key_bytes):
-                out_lines.append(name + b": " + self._remote_key_bytes)
-            elif self._local_key_bytes in line:
-                out_lines.append(line.replace(self._local_key_bytes, self._remote_key_bytes))
-            else:
-                out_lines.append(line)
-        # Force single-request-per-connection so HTTP/1.1 keep-alive never sends a second
-        # un-rewritten request containing the shared local key down the raw TCP pipe.
-        out_lines.append(b"Connection: close")
-        return b"\r\n".join(out_lines) + sep + rest
-
-    def _handle_client(self, client: socket.socket) -> None:
-        upstream: socket.socket | None = None
-        counted = False
-        try:
-            client.settimeout(10.0)
-            first_chunk = client.recv(65536)
-            if not first_chunk:
-                return
-            if self._local_key_bytes and self._remote_key_bytes:
-                while b"\r\n\r\n" not in first_chunk and len(first_chunk) < 65536:
-                    more = client.recv(65536 - len(first_chunk))
-                    if not more:
-                        break
-                    first_chunk += more
-                rewritten = self._rewrite_http_head(first_chunk)
-                if rewritten is None:
-                    try:
-                        client.sendall(b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-                    except OSError:
-                        pass
-                    return
-                first_chunk = rewritten
-
-            is_health = any(first_chunk.startswith(prefix) for prefix in self.HEALTH_PREFIXES)
-            if not is_health:
-                self.touch()
-                with self._lock:
-                    self._active_connections += 1
-                    counted = True
-
-            upstream = socket.create_connection(("127.0.0.1", self.target_port), timeout=10.0)
-            client.settimeout(None)
-            upstream.settimeout(None)
-            upstream.sendall(first_chunk)
-
-            def pipe(src: socket.socket, dst: socket.socket, mark_activity: bool) -> None:
-                try:
-                    while True:
-                        data = src.recv(65536)
-                        if not data:
-                            break
-                        if mark_activity:
-                            self.touch()
-                        dst.sendall(data)
-                except OSError:
-                    pass
-                finally:
-                    try:
-                        dst.shutdown(socket.SHUT_WR)
-                    except OSError:
-                        pass
-
-            t1 = threading.Thread(target=pipe, args=(client, upstream, not is_health), daemon=True)
-            t2 = threading.Thread(target=pipe, args=(upstream, client, not is_health), daemon=True)
-            t1.start()
-            t2.start()
-            t1.join()
-            t2.join()
-        except OSError:
-            pass
-        finally:
-            if counted:
-                with self._lock:
-                    self._active_connections = max(0, self._active_connections - 1)
-                self.touch()
-            for s in (client, upstream):
-                if s:
-                    try:
-                        s.close()
-                    except OSError:
-                        pass
 
     def _watch_loop(self) -> None:
         while not self._stop_event.is_set():
