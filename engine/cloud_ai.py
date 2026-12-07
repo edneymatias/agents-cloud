@@ -1118,6 +1118,7 @@ def cmd_use(args: argparse.Namespace) -> int:
             except Exception as stop_exc:
                 session_cleared = False
                 err = f"{err} (remote stop unconfirmed: {stop_exc})"
+                _record_unconfirmed_session(session.session_id, provider_id, rid, err)
         fail_patch: dict[str, Any] = {
             "unit": "failed",
             "phase": "failed" if (session is None or session_cleared) and not uncertain_sid else "stop_failed",

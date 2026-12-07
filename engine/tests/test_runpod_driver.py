@@ -738,6 +738,66 @@ class RunPodDriverTests(unittest.TestCase):
             self.assertFalse(collector_runpod._cache_path().is_file())
             self.assertFalse(gpu_cache.is_file())
 
+    def test_post_create_log_or_handoff_failure_never_loses_pod_id(self) -> None:
+        drv = RunPodDriver()
+        drv._save_api_key("rpa_valid")
+        drv.log_dir = Path(self._tmp.name) / "logs"
+
+        def fake_urlopen(req, timeout=20):
+            if req.full_url.startswith("https://api.runpod.io/v2/catalog/gpus"):
+                return _FakeResponse({"gpus": []})
+            if req.full_url == "https://api.runpod.io/v2/pods" and req.get_method() == "POST":
+                return _FakeResponse({"id": "pod_handoff_1"})
+            if req.full_url == "https://api.runpod.io/v2/pods/pod_handoff_1" and req.get_method() == "GET":
+                return _FakeResponse(
+                    {
+                        "id": "pod_handoff_1",
+                        "status": "RUNNING",
+                        "ssh": {"direct": {"host": "194.68.245.10", "port": 22045, "username": "root"}},
+                    }
+                )
+            raise AssertionError(f"Unexpected call: {req.get_method()} {req.full_url}")
+
+        class _DummySock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        # 1. Log write raising OSError after creation must NOT abort provisioning or leak the pod.
+        orig_open = Path.open
+
+        def failing_log_open(path_self, *a, **kw):
+            if str(path_self).endswith(".log"):
+                raise OSError("No space left on device")
+            return orig_open(path_self, *a, **kw)
+
+        with (
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": self._tmp.name}, clear=False),
+            mock.patch.object(drv, "ensure_ssh_key", return_value=(Path(self._tmp.name) / "id_ed25519", "ssh-ed25519 TEST")),
+            mock.patch("urllib.request.urlopen", side_effect=fake_urlopen),
+            mock.patch("socket.create_connection", return_value=_DummySock()),
+            mock.patch.object(Path, "open", failing_log_open),
+        ):
+            session = drv.provision("A40", "inkling-2-mini-runpod")
+        self.assertEqual(session.session_id, "pod_handoff_1")
+
+        # 2. Failure in _clear_known_host (post-TCP handoff) must invoke stop(pod_id) and mark uncertain_session_id if stop fails.
+        with (
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": self._tmp.name}, clear=False),
+            mock.patch.object(drv, "ensure_ssh_key", return_value=(Path(self._tmp.name) / "id_ed25519", "ssh-ed25519 TEST")),
+            mock.patch("urllib.request.urlopen", side_effect=fake_urlopen),
+            mock.patch("socket.create_connection", return_value=_DummySock()),
+            mock.patch.object(drv, "_clear_known_host", side_effect=RuntimeError("ssh-keygen boom")),
+            mock.patch.object(drv, "stop", side_effect=DriverError("offline")) as m_stop,
+        ):
+            with self.assertRaises(DriverError) as ctx:
+                drv.provision("A40", "inkling-2-mini-runpod")
+        m_stop.assert_called_once_with("pod_handoff_1")
+        self.assertEqual(ctx.exception.uncertain_session_id, "pod_handoff_1")
+        self.assertFalse(ctx.exception.capacity)
+
 
 if __name__ == "__main__":
     unittest.main()
