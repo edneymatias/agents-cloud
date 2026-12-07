@@ -271,6 +271,134 @@ class TestWatchdog(unittest.TestCase):
         self.assertNotIn(b"shared_local_secret_999", received[0])
         self.assertIn(b"ephemeral_session_tok_abc", received[0])
 
+    def test_body_size_limits_and_client_read_timeout(self) -> None:
+        upstream, up_port = _start_echo_server()
+        proxy = IdleWatchdogProxy(
+            listen_port=0,
+            target_port=up_port,
+            recipe_name="Inkling 2 Mini",
+            idle_timeout_s=30.0,
+            max_request_body_bytes=16,
+            client_read_timeout_s=0.15,
+            poll_interval_s=0.1,
+        )
+        try:
+            port = proxy.start()
+            # 1. Fixed Content-Length exceeding limit -> 413
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as cli:
+                cli.sendall(b"POST /v1/chat HTTP/1.1\r\nHost: localhost\r\nContent-Length: 32\r\n\r\n" + b"a" * 32)
+                resp = cli.recv(4096)
+            self.assertIn(b"413", resp)
+
+            # 2. Chunked body exceeding cumulative limit -> 413
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as cli:
+                cli.sendall(
+                    b"POST /v1/chat HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    b"a\r\n0123456789\r\n"
+                    b"a\r\n0123456789\r\n"
+                    b"0\r\n\r\n"
+                )
+                resp = cli.recv(4096)
+            self.assertIn(b"413", resp)
+
+            # 3. Slow/stalled client body -> 408
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as cli:
+                cli.sendall(b"POST /v1/chat HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n12")
+                resp = cli.recv(4096)
+            self.assertIn(b"408", resp)
+        finally:
+            proxy.stop()
+            upstream.close()
+
+    def test_stalled_upstream_times_out_and_allows_idle_shutdown_while_healthy_stream_continues(self) -> None:
+        # Part A: Healthy stream lasting LONGER than upstream_inactivity_timeout_s succeeds because chunks keep arriving.
+        stream_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        stream_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        stream_srv.bind(("127.0.0.1", 0))
+        stream_srv.listen(4)
+        stream_port = int(stream_srv.getsockname()[1])
+
+        def serve_healthy_stream() -> None:
+            try:
+                conn, _ = stream_srv.accept()
+                with conn:
+                    conn.recv(4096)
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    for i in range(4):
+                        time.sleep(0.1)
+                        part = f"tok{i}\n".encode()
+                        conn.sendall(f"{len(part):x}\r\n".encode() + part + b"\r\n")
+                    conn.sendall(b"0\r\n\r\n")
+            except OSError:
+                pass
+
+        threading.Thread(target=serve_healthy_stream, daemon=True).start()
+        proxy_stream = IdleWatchdogProxy(
+            listen_port=0,
+            target_port=stream_port,
+            recipe_name="Stream",
+            idle_timeout_s=5.0,
+            upstream_inactivity_timeout_s=0.25,
+            poll_interval_s=0.05,
+        )
+        try:
+            p = proxy_stream.start()
+            with socket.create_connection(("127.0.0.1", p), timeout=3) as cli:
+                cli.sendall(b"POST /v1/chat HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}")
+                out = b""
+                while True:
+                    d = cli.recv(4096)
+                    if not d:
+                        break
+                    out += d
+            self.assertIn(b"tok0", out)
+            self.assertIn(b"tok3", out)
+        finally:
+            proxy_stream.stop()
+            stream_srv.close()
+
+        # Part B: Stalled upstream times out, releases _active_connections, and allows idle shutdown to trigger.
+        stall_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        stall_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        stall_srv.bind(("127.0.0.1", 0))
+        stall_srv.listen(4)
+        stall_port = int(stall_srv.getsockname()[1])
+        release_stall = threading.Event()
+
+        def serve_stalled() -> None:
+            try:
+                conn, _ = stall_srv.accept()
+                with conn:
+                    conn.recv(4096)
+                    release_stall.wait(timeout=5.0)
+            except OSError:
+                pass
+
+        threading.Thread(target=serve_stalled, daemon=True).start()
+        idled = threading.Event()
+        proxy_stall = IdleWatchdogProxy(
+            listen_port=0,
+            target_port=stall_port,
+            recipe_name="Stalled",
+            idle_timeout_s=0.3,
+            warn_before_s=0.1,
+            on_warn=lambda _r: None,
+            on_idle=lambda: idled.set(),
+            upstream_inactivity_timeout_s=0.2,
+            poll_interval_s=0.05,
+        )
+        try:
+            p = proxy_stall.start()
+            with socket.create_connection(("127.0.0.1", p), timeout=3) as cli:
+                cli.sendall(b"POST /v1/chat HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}")
+                resp = cli.recv(4096)
+            self.assertIn(b"504", resp)
+            self.assertTrue(idled.wait(timeout=2.0), "Stalled upstream must release active count for idle shutdown")
+        finally:
+            release_stall.set()
+            proxy_stall.stop()
+            stall_srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()
