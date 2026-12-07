@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -583,6 +584,7 @@ class RunPodDriverTests(unittest.TestCase):
         self.assertFalse(ctx.exception.capacity)
         self.assertEqual(len(post_names), 1)
         self.assertIn(post_names[0], str(ctx.exception))
+        self.assertEqual(ctx.exception.uncertain_session_id, f"name:{post_names[0]}")
 
         # Case D: POST returns 200 without "id" -> reconciles without posting to next tier.
         post_names.clear()
@@ -797,6 +799,89 @@ class RunPodDriverTests(unittest.TestCase):
         m_stop.assert_called_once_with("pod_handoff_1")
         self.assertEqual(ctx.exception.uncertain_session_id, "pod_handoff_1")
         self.assertFalse(ctx.exception.capacity)
+
+    def test_ambiguous_create_reconciles_despite_cancel_and_stop_resolves_name_token(self) -> None:
+        import urllib.error
+
+        drv = RunPodDriver()
+        drv._save_api_key("rpa_valid")
+        drv.log_dir = Path(self._tmp.name) / "logs"
+
+        # 1. Cancel is already True during reconciliation, 1st GET is empty, 2nd GET finds late pod -> MUST keep polling and DELETE it!
+        post_names: list[str] = []
+        list_calls = [0]
+        deleted: list[str] = []
+        fake_now = [0.0]
+
+        def fake_clock() -> float:
+            return fake_now[0]
+
+        def fake_sleep(sec: float) -> None:
+            fake_now[0] += sec
+
+        def fake_cancel_then_late_pod(req, timeout=20):
+            if req.full_url.startswith("https://api.runpod.io/v2/catalog/gpus"):
+                return _FakeResponse({"gpus": []})
+            if req.full_url == "https://api.runpod.io/v2/pods" and req.get_method() == "POST":
+                post_names.append(json.loads(req.data.decode("utf-8"))["name"])
+                raise urllib.error.URLError("timed out")
+            if req.full_url == "https://api.runpod.io/v2/pods" and req.get_method() == "GET":
+                list_calls[0] += 1
+                if list_calls[0] == 1:
+                    return _FakeResponse({"pods": []})
+                return _FakeResponse({"pods": [{"id": "pod_late_cancel", "name": post_names[0], "status": "RUNNING"}]})
+            if req.full_url == "https://api.runpod.io/v2/pods/pod_late_cancel" and req.get_method() == "DELETE":
+                deleted.append(req.full_url)
+                return _FakeResponse({})
+            raise AssertionError(f"Unexpected call: {req.get_method()} {req.full_url}")
+
+        cancel_armed = [False]
+
+        def should_cancel_after_post() -> bool:
+            return bool(post_names) and cancel_armed[0]
+
+        with (
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": self._tmp.name}, clear=False),
+            mock.patch.object(drv, "ensure_ssh_key", return_value=(Path(self._tmp.name) / "id_ed25519", "ssh-ed25519 TEST")),
+            mock.patch("urllib.request.urlopen", side_effect=fake_cancel_then_late_pod),
+            mock.patch("engine.providers.runpod.time.monotonic", side_effect=fake_clock),
+            mock.patch("engine.providers.runpod.time.sleep", side_effect=fake_sleep),
+        ):
+            cancel_armed[0] = True
+            with self.assertRaises(DriverError) as ctx:
+                drv.provision("A40", "inkling-2-mini-runpod", should_cancel=should_cancel_after_post)
+
+        self.assertEqual(list_calls[0], 2)
+        self.assertEqual(len(deleted), 1)
+        self.assertTrue(ctx.exception.cancelled)
+        self.assertFalse(ctx.exception.capacity)
+        self.assertIsNone(ctx.exception.uncertain_session_id)
+
+        # 2. stop("name:<pod_name>") finds and deletes a late-appearing pod.
+        deleted.clear()
+        late_name = "omarchy-inkling-2-mini-runpod-1700000000-abc123"
+
+        def fake_stop_by_name(req, timeout=20):
+            if req.full_url == "https://api.runpod.io/v2/pods" and req.get_method() == "GET":
+                return _FakeResponse({"pods": [{"id": "pod_very_late", "name": late_name, "status": "RUNNING"}]})
+            if req.full_url == "https://api.runpod.io/v2/pods/pod_very_late" and req.get_method() == "DELETE":
+                deleted.append(req.full_url)
+                return _FakeResponse({})
+            raise AssertionError(f"Unexpected call: {req.get_method()} {req.full_url}")
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_stop_by_name):
+            drv.stop(f"name:{late_name}")
+        self.assertEqual(len(deleted), 1)
+
+        # 3. stop("name:<fresh_pod_name>") refuses to clear early while inside creation window, but clears after window.
+        now_ts = int(time.time())
+        fresh_name = f"omarchy-inkling-2-mini-runpod-{now_ts}-def456"
+        old_name = f"omarchy-inkling-2-mini-runpod-{now_ts - 120}-def456"
+
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResponse({"pods": []})):
+            with self.assertRaises(DriverError):
+                drv.stop(f"name:{fresh_name}")
+            drv.stop(f"name:{old_name}")
 
 
 if __name__ == "__main__":

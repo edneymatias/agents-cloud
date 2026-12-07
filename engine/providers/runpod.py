@@ -46,6 +46,14 @@ def _cache_root() -> Path:
     return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "omarchy"
 
 
+def _pod_name_timestamp(pod_name: str) -> int | None:
+    """Extract the unix epoch timestamp embedded in `omarchy-<recipe>-<ts>-<hex>`."""
+    parts = str(pod_name or "").rsplit("-", 2)
+    if len(parts) == 3 and parts[1].isdigit():
+        return int(parts[1])
+    return None
+
+
 def _append_log(log_path: Path, text: str) -> None:
     """Best-effort diagnostic log write; never abort provisioning or lose a created Pod ID."""
     try:
@@ -473,11 +481,12 @@ class RunPodDriver(CloudDriver):
             return None
         return True
 
-    def _find_pod_by_name(self, pod_name: str) -> str | None:
+    def _find_pods_by_name(self, pod_name: str) -> list[str]:
         pods_resp = self._request("GET", "/v2/pods")
         pods = pods_resp.get("pods") if isinstance(pods_resp, dict) else []
         if not isinstance(pods, list):
-            return None
+            return []
+        found: list[str] = []
         for pod in pods:
             if not isinstance(pod, dict):
                 continue
@@ -488,8 +497,12 @@ class RunPodDriver(CloudDriver):
                 continue
             pid = str(pod.get("id") or "").strip()
             if pid:
-                return pid
-        return None
+                found.append(pid)
+        return found
+
+    def _find_pod_by_name(self, pod_name: str) -> str | None:
+        matches = self._find_pods_by_name(pod_name)
+        return matches[0] if matches else None
 
     def _reconcile_ambiguous_create(
         self,
@@ -497,7 +510,12 @@ class RunPodDriver(CloudDriver):
         log_path: Path,
         should_cancel: Callable[[], bool] | None = None,
     ) -> str:
-        """Poll GET /v2/pods for up to CREATE_RECONCILE_WINDOW_S to adopt a Pod created during an ambiguous error."""
+        """Poll GET /v2/pods for the full CREATE_RECONCILE_WINDOW_S independently of cancellation.
+
+        Never stops reconciling early on cancellation: if a Pod appears later during the window,
+        returns its ID so the caller can adopt it or terminate it cleanly; if unresolved after
+        the window, retains `name:<pod_name>` in `uncertain_session_id` for durable cleanup.
+        """
         deadline = time.monotonic() + CREATE_RECONCILE_WINDOW_S
         attempt = 0
         while True:
@@ -510,16 +528,16 @@ class RunPodDriver(CloudDriver):
             except DriverError as exc:
                 _append_log(log_path, f"[reconcile #{attempt}] GET /v2/pods failed: {exc}\n")
 
-            if should_cancel and should_cancel():
-                break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             time.sleep(min(CREATE_RECONCILE_INTERVAL_S, remaining))
 
         raise DriverError(
-            f"RunPod pod creation status uncertain ({pod_name}) — check the RunPod dashboard before retrying.",
+            f"RunPod pod creation status uncertain ({pod_name}) — pending cleanup; retry Stop or check the RunPod dashboard.",
             capacity=False,
+            cancelled=bool(should_cancel and should_cancel()),
+            uncertain_session_id=f"name:{pod_name}",
         )
 
     def _extract_direct_ssh(self, pod: dict[str, Any]) -> tuple[str, int, str] | None:
@@ -987,6 +1005,15 @@ nohup /workspace/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SEC
     def status(self, session_id: str) -> str:
         if not session_id:
             return "inactive"
+        if session_id.startswith("name:"):
+            pod_name = session_id[5:].strip()
+            if not pod_name:
+                return "inactive"
+            try:
+                matches = self._find_pods_by_name(pod_name)
+            except DriverError:
+                return "failed"
+            return self.status(matches[0]) if matches else "inactive"
         try:
             pod = self._request("GET", f"/v2/pods/{urllib.parse.quote(session_id, safe='')}")
         except DriverError:
@@ -1004,6 +1031,22 @@ nohup /workspace/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SEC
 
     def stop(self, session_id: str) -> None:
         if not session_id:
+            return
+        if session_id.startswith("name:"):
+            pod_name = session_id[5:].strip()
+            if not pod_name:
+                return
+            matches = self._find_pods_by_name(pod_name)
+            if matches:
+                for pid in matches:
+                    self.stop(pid)
+                return
+            created_ts = _pod_name_timestamp(pod_name)
+            if created_ts is not None and (time.time() - created_ts) < CREATE_RECONCILE_WINDOW_S:
+                raise DriverError(
+                    f"RunPod pod {pod_name} is still within the creation reconciliation window; retry stop shortly.",
+                    capacity=False,
+                )
             return
         try:
             self._request("DELETE", f"/v2/pods/{urllib.parse.quote(session_id, safe='')}")
