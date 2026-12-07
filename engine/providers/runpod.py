@@ -886,6 +886,7 @@ nohup /workspace/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SEC
         for attempt in range(len(retry_delays) + 1):
             with log_file.open("a", encoding="utf-8") as lf:
                 lf.write(f"\n--- RunPod bootstrap attempt {attempt + 1}/{len(retry_delays) + 1} at {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n")
+                lf.flush()
                 try:
                     proc = subprocess.run(
                         ssh_cmd,
