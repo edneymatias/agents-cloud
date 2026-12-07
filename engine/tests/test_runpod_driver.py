@@ -873,15 +873,15 @@ class RunPodDriverTests(unittest.TestCase):
             drv.stop(f"name:{late_name}")
         self.assertEqual(len(deleted), 1)
 
-        # 3. stop("name:<fresh_pod_name>") refuses to clear early while inside creation window, but clears after window.
+        # 3. Empty GET /v2/pods for name:<pod_name> NEVER clears on its own (even long after creation window).
         now_ts = int(time.time())
-        fresh_name = f"omarchy-inkling-2-mini-runpod-{now_ts}-def456"
-        old_name = f"omarchy-inkling-2-mini-runpod-{now_ts - 120}-def456"
+        old_name = f"omarchy-inkling-2-mini-runpod-{now_ts - 3600}-def456"
 
         with mock.patch("urllib.request.urlopen", return_value=_FakeResponse({"pods": []})):
-            with self.assertRaises(DriverError):
-                drv.stop(f"name:{fresh_name}")
-            drv.stop(f"name:{old_name}")
+            with self.assertRaises(DriverError) as ctx:
+                drv.stop(f"name:{old_name}")
+        self.assertTrue(getattr(ctx.exception, "uncertain_not_found", False))
+        self.assertIn("--confirm-clear", str(ctx.exception))
 
 
 if __name__ == "__main__":

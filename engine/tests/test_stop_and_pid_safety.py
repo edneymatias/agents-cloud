@@ -561,6 +561,68 @@ class TestStopAndPidSafety(unittest.TestCase):
         self.assertEqual(entry["phase"], "stop_failed")
         self.assertIn("pod_billable_42", st.get("unconfirmed_sessions") or {})
 
+    def test_stop_preserves_uncertain_name_until_provider_confirms_or_explicit_confirm_clear(self) -> None:
+        token = "name:omarchy-inkling-2-mini-runpod-1700000000-abc123"
+        save_cloud_status(
+            {
+                "schema": 1,
+                "models": {
+                    "inkling-2-mini-runpod": {
+                        "recipe": "inkling-2-mini-runpod",
+                        "name": "Inkling 2 Mini",
+                        "provider": "runpod",
+                        "unit": "failed",
+                        "phase": "stop_failed",
+                        "session_id": token,
+                    }
+                },
+                "unconfirmed_sessions": {
+                    token: {
+                        "session_id": token,
+                        "provider": "runpod",
+                        "recipe": "inkling-2-mini-runpod",
+                        "error": "uncertain",
+                    }
+                },
+                "providers": {},
+                "last": None,
+            },
+            sync_bridge=False,
+        )
+
+        not_found_err = DriverError("No pod found")
+        setattr(not_found_err, "uncertain_not_found", True)
+        fake_drv = mock.Mock()
+        fake_drv.stop.side_effect = not_found_err
+
+        # 1. Ordinary Stop MUST preserve the pending name token when lookup returns empty.
+        with mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv):
+            ok, _err = cloud_ai._stop_one("inkling-2-mini-runpod", cloud_ai.load_cloud_status())
+        self.assertFalse(ok)
+        st = cloud_ai.load_cloud_status()
+        self.assertEqual(st["models"]["inkling-2-mini-runpod"]["session_id"], token)
+        self.assertIn(token, st.get("unconfirmed_sessions") or {})
+
+        # 2. Network error with --confirm-clear MUST STILL preserve (only uncertain_not_found may clear).
+        fake_drv.stop.side_effect = DriverError("network offline")
+        with mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv):
+            ok_net, _ = cloud_ai._stop_one("inkling-2-mini-runpod", cloud_ai.load_cloud_status(), confirm_clear=True)
+        self.assertFalse(ok_net)
+        st = cloud_ai.load_cloud_status()
+        self.assertEqual(st["models"]["inkling-2-mini-runpod"]["session_id"], token)
+
+        # 3. Explicit --confirm-clear after empty provider lookup resolves and clears both status and unconfirmed_sessions.
+        fake_drv.stop.side_effect = not_found_err
+        with mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv):
+            ok_clear, _ = cloud_ai._stop_one("inkling-2-mini-runpod", cloud_ai.load_cloud_status(), confirm_clear=True)
+            retry_ok = cloud_ai._retry_unconfirmed_sessions({"inkling-2-mini-runpod"}, confirm_clear=True)
+        self.assertTrue(ok_clear)
+        self.assertTrue(retry_ok)
+        st = cloud_ai.load_cloud_status()
+        self.assertIsNone(st["models"]["inkling-2-mini-runpod"]["session_id"])
+        self.assertEqual(st["models"]["inkling-2-mini-runpod"]["unit"], "inactive")
+        self.assertNotIn(token, st.get("unconfirmed_sessions") or {})
+
 
 if __name__ == "__main__":
     unittest.main()
