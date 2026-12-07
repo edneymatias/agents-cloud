@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from engine.cloud_ai import _allocate_with_wait
+from engine.cloud_ai import _AllocationCancelled, _allocate_with_wait
 from engine.providers.base import DriverError, SessionHandle
 
 
@@ -31,7 +31,7 @@ class _ProbeDriver:
     def check_availability(self, gpu: str) -> bool | None:
         return self.avail_seq.pop(0) if self.avail_seq else False
 
-    def provision(self, gpu: str, recipe_id: str, on_progress=None) -> SessionHandle:
+    def provision(self, gpu: str, recipe_id: str, on_progress=None, should_cancel=None) -> SessionHandle:
         self.provision_calls.append(gpu)
         return SessionHandle(
             provider="runpod",
@@ -53,7 +53,7 @@ class _ColabLikeDriver:
     def check_availability(self, gpu: str) -> bool | None:
         return None
 
-    def provision(self, gpu: str, recipe_id: str, on_progress=None) -> SessionHandle:
+    def provision(self, gpu: str, recipe_id: str, on_progress=None, should_cancel=None) -> SessionHandle:
         self.provision_calls.append(gpu)
         outcome = self.outcomes.pop(0)
         if isinstance(outcome, Exception):
@@ -98,8 +98,8 @@ class TestCloudWait(unittest.TestCase):
         clock = _FakeClock()
         driver = _ColabLikeDriver(
             [
-                DriverError("Colab L4 temporarily unavailable (503)"),
-                DriverError("Colab A100 temporarily unavailable (503)"),
+                DriverError("Colab L4 temporarily unavailable (503)", capacity=True),
+                DriverError("Colab A100 temporarily unavailable (503)", capacity=True),
                 "omarchy-ace-ok",
             ]
         )
@@ -146,6 +146,96 @@ class TestCloudWait(unittest.TestCase):
 
         self.assertIn("412", str(ctx.exception))
         self.assertEqual(clock.sleeps, [])
+
+    def test_uncertain_session_id_is_never_retried_even_if_marked_capacity(self) -> None:
+        clock = _FakeClock()
+        driver = _ColabLikeDriver(
+            [
+                DriverError(
+                    "Timed out waiting for SSH",
+                    capacity=True,
+                    uncertain_session_id="pod_billable_99",
+                ),
+                "should-never-be-called",
+            ]
+        )
+        targets = [
+            {"provider": "runpod", "gpu": "A40"},
+            {"provider": "runpod", "gpu": "RTX A6000"},
+        ]
+
+        with self.assertRaises(DriverError) as ctx:
+            _allocate_with_wait(
+                targets=targets,
+                rid="inkling-2-mini-runpod",
+                on_target_switch=lambda *_: None,
+                on_progress=lambda *_: None,
+                wait_seconds=600,
+                sleep_fn=clock.sleep,
+                clock_fn=clock,
+                jitter_fn=lambda: 0,
+                driver_getter=lambda _: driver,
+            )
+
+        self.assertEqual(ctx.exception.uncertain_session_id, "pod_billable_99")
+        self.assertEqual(driver.provision_calls, ["A40"])
+        self.assertEqual(clock.sleeps, [])
+
+    def test_timed_out_or_insufficient_without_capacity_flag_fails_fast(self) -> None:
+        for msg in ("Unable to reach RunPod API: timed out", "Insufficient balance"):
+            clock = _FakeClock()
+            driver = _ColabLikeDriver([DriverError(msg, capacity=False)])
+            targets = [
+                {"provider": "runpod", "gpu": "A40"},
+                {"provider": "runpod", "gpu": "RTX A6000"},
+            ]
+            with self.assertRaises(DriverError):
+                _allocate_with_wait(
+                    targets=targets,
+                    rid="inkling-2-mini-runpod",
+                    on_target_switch=lambda *_: None,
+                    on_progress=lambda *_: None,
+                    wait_seconds=600,
+                    sleep_fn=clock.sleep,
+                    clock_fn=clock,
+                    jitter_fn=lambda: 0,
+                    driver_getter=lambda _: driver,
+                )
+            self.assertEqual(driver.provision_calls, ["A40"])
+            self.assertEqual(clock.sleeps, [])
+
+    def test_cancelled_provision_maps_to_allocation_cancelled_unless_uncertain(self) -> None:
+        clock = _FakeClock()
+        clean_cancel = _ColabLikeDriver([DriverError("Allocation cancelled.", cancelled=True)])
+        with self.assertRaises(_AllocationCancelled):
+            _allocate_with_wait(
+                targets=[{"provider": "runpod", "gpu": "A40"}],
+                rid="inkling-2-mini-runpod",
+                on_target_switch=lambda *_: None,
+                on_progress=lambda *_: None,
+                wait_seconds=600,
+                sleep_fn=clock.sleep,
+                clock_fn=clock,
+                jitter_fn=lambda: 0,
+                driver_getter=lambda _: clean_cancel,
+            )
+
+        uncertain_cancel = _ColabLikeDriver(
+            [DriverError("Allocation cancelled.", cancelled=True, uncertain_session_id="pod_cancel_fail")]
+        )
+        with self.assertRaises(DriverError) as ctx:
+            _allocate_with_wait(
+                targets=[{"provider": "runpod", "gpu": "A40"}],
+                rid="inkling-2-mini-runpod",
+                on_target_switch=lambda *_: None,
+                on_progress=lambda *_: None,
+                wait_seconds=600,
+                sleep_fn=clock.sleep,
+                clock_fn=clock,
+                jitter_fn=lambda: 0,
+                driver_getter=lambda _: uncertain_cancel,
+            )
+        self.assertEqual(ctx.exception.uncertain_session_id, "pod_cancel_fail")
 
 
 if __name__ == "__main__":

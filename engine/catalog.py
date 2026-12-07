@@ -25,16 +25,38 @@ class CloudCatalog:
         recipe_id: str,
         provider: str | None = None,
         eligible_gpus: list[str] | None = None,
+        live_pricing_by_provider: dict[str, dict[str, dict[str, Any]]] | None = None,
     ) -> list[dict[str, Any]]:
         recipe = self.recipes.get(recipe_id)
         if not recipe:
             return []
-        targets = list(recipe.get("target") or [])
+        targets = [dict(t) for t in (recipe.get("target") or [])]
         if provider:
             targets = [t for t in targets if str(t.get("provider", "")).lower() == provider.lower()]
         if eligible_gpus:
             allowed = {g.upper() for g in eligible_gpus}
             targets = [t for t in targets if str(t.get("gpu", "")).upper() in allowed]
+        if live_pricing_by_provider and targets:
+            ranked: list[tuple[int, float, int, dict[str, Any]]] = []
+            any_live = False
+            for idx, t in enumerate(targets):
+                prov = str(t.get("provider", "")).lower()
+                gpu_key = str(t.get("gpu", "")).strip().lower()
+                live_map = live_pricing_by_provider.get(prov) or {}
+                info = live_map.get(gpu_key)
+                in_stock = True
+                if isinstance(info, dict):
+                    any_live = True
+                    live_rate = info.get("cost_rate")
+                    if isinstance(live_rate, (int, float)) and float(live_rate) > 0:
+                        t["cost_rate"] = round(float(live_rate), 2)
+                    in_stock = bool(info.get("available", True))
+                rate_val = t.get("cost_rate")
+                eff_rate = float(rate_val) if isinstance(rate_val, (int, float)) and float(rate_val) > 0 else 999999.0
+                ranked.append((0 if in_stock else 1, eff_rate, idx, t))
+            if any_live:
+                ranked.sort(key=lambda item: (item[0], item[1], item[2]))
+                targets = [item[3] for item in ranked]
         return targets
 
     def target_for(
@@ -42,8 +64,14 @@ class CloudCatalog:
         recipe_id: str,
         provider: str | None = None,
         eligible_gpus: list[str] | None = None,
+        live_pricing_by_provider: dict[str, dict[str, dict[str, Any]]] | None = None,
     ) -> dict[str, Any] | None:
-        matches = self.targets_for(recipe_id, provider=provider, eligible_gpus=eligible_gpus)
+        matches = self.targets_for(
+            recipe_id,
+            provider=provider,
+            eligible_gpus=eligible_gpus,
+            live_pricing_by_provider=live_pricing_by_provider,
+        )
         return matches[0] if matches else None
 
     def measurement_for(self, target: dict[str, Any]) -> dict[str, Any]:
@@ -70,20 +98,25 @@ class CloudCatalog:
             "video": "videos",
             "music": "music",
         }.get(kind, "recipes")
+        wildcard_match: bool | None = None
         for cls in self.best:
-            if (
-                str(cls.get("provider", "")).lower() == provider.lower()
-                and str(cls.get("gpu", "")).lower() == gpu.lower()
-            ):
-                picks = cls.get(list_key) or []
-                return bool(picks) and str(picks[0]) == recipe_id
-        return False
+            if str(cls.get("provider", "")).lower() != provider.lower():
+                continue
+            cls_gpu = str(cls.get("gpu", "")).strip()
+            picks = cls.get(list_key) or []
+            if cls_gpu.lower() == gpu.lower():
+                if picks:
+                    return str(picks[0]) == recipe_id
+            elif cls_gpu == "*" and picks:
+                wildcard_match = str(picks[0]) == recipe_id
+        return bool(wildcard_match)
 
     def list_entries(
         self,
         auth_by_provider: dict[str, tuple[bool, str]],
         active_models: dict[str, dict[str, Any]] | None = None,
         eligible_by_provider: dict[str, list[str]] | None = None,
+        live_pricing_by_provider: dict[str, dict[str, dict[str, Any]]] | None = None,
     ) -> list[dict[str, Any]]:
         """Build list.json entries mirroring omarchy-local-ai's list.json contract."""
         active_models = active_models or {}
@@ -97,7 +130,12 @@ class CloudCatalog:
                 continue
             provider = str(all_targets[0].get("provider", "")).lower()
             eligible = eligible_by_provider.get(provider) or []
-            matched_targets = self.targets_for(rid, provider=provider, eligible_gpus=eligible or None)
+            matched_targets = self.targets_for(
+                rid,
+                provider=provider,
+                eligible_gpus=eligible or None,
+                live_pricing_by_provider=live_pricing_by_provider,
+            )
             target = matched_targets[0] if matched_targets else all_targets[0]
             gpu = str(target.get("gpu", ""))
             runtime_id = str(recipe.get("runtime", ""))

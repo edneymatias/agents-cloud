@@ -28,11 +28,14 @@ from engine.state import (  # noqa: E402
     cloud_state_dir,
     ensure_api_key,
     load_cloud_status,
+    load_provider_gpu_cache,
     local_state_dir,
     mutate_cloud_status,
     save_cloud_list,
     save_cloud_usage,
+    save_provider_gpu_cache,
     sync_agent_local_bridge,
+    update_cloud_usage,
     write_opencode_overlay,
     write_pi_overlay,
 )
@@ -45,8 +48,9 @@ WAIT_POLL_MAX_SECONDS = 90
 
 
 def _is_capacity_error(err: Exception | str) -> bool:
-    low = str(err).lower()
-    return any(tok in low for tok in ("503", "unavailable", "timed out", "capacity"))
+    if getattr(err, "uncertain_session_id", None):
+        return False
+    return bool(getattr(err, "capacity", False))
 
 
 class _AllocationCancelled(RuntimeError):
@@ -102,10 +106,17 @@ def _allocate_with_wait(
                 raise _AllocationCancelled("Allocation cancelled before provisioning.")
 
             try:
-                session = cand_driver.provision(gpu=cand_gpu, recipe_id=rid, on_progress=on_progress)
+                session = cand_driver.provision(
+                    gpu=cand_gpu,
+                    recipe_id=rid,
+                    on_progress=on_progress,
+                    should_cancel=should_cancel,
+                )
                 return session, cand_driver, cand_provider, cand_gpu
             except Exception as prov_exc:
                 last_prov_err = prov_exc
+                if getattr(prov_exc, "cancelled", False) and not getattr(prov_exc, "uncertain_session_id", None):
+                    raise _AllocationCancelled("Allocation cancelled during provisioning.") from prov_exc
                 if _is_capacity_error(prov_exc):
                     saw_capacity_block = True
                     continue
@@ -185,13 +196,38 @@ def _notify(
 def _probe_providers() -> tuple[dict[str, tuple[bool, str]], dict[str, list[str]]]:
     auth_result: dict[str, tuple[bool, str]] = {}
     eligible_result: dict[str, list[str]] = {}
+    usage_out: dict[str, Any] = {}
     for pid in DRIVERS:
         driver = get_driver(pid)
         avail, reason = driver.is_available()
         if not avail:
             auth_result[pid] = (False, reason)
+            usage_out[pid] = {
+                "provider": pid,
+                "authenticated": False,
+                "remaining": None,
+                "total": None,
+                "burn_rate_per_hour": None,
+                "unit": getattr(driver, "cost_unit", "CU").split("/")[0],
+                "eligible_gpus": [],
+                "active_sessions": [],
+                "error": reason,
+                "fetched_ms": int(time.time() * 1000),
+            }
             continue
         snap = driver.usage()
+        usage_out[pid] = {
+            "provider": snap.provider,
+            "authenticated": snap.authenticated,
+            "remaining": snap.remaining,
+            "total": snap.total,
+            "burn_rate_per_hour": snap.burn_rate_per_hour,
+            "unit": snap.unit,
+            "eligible_gpus": snap.eligible_gpus,
+            "active_sessions": snap.active_sessions,
+            "error": snap.error,
+            "fetched_ms": int(time.time() * 1000),
+        }
         if snap.eligible_gpus:
             eligible_result[pid] = list(snap.eligible_gpus)
         if not snap.authenticated:
@@ -200,6 +236,7 @@ def _probe_providers() -> tuple[dict[str, tuple[bool, str]], dict[str, list[str]
             auth_result[pid] = (False, f"No {snap.unit} balance available on {driver.display_name}")
         else:
             auth_result[pid] = (True, "")
+    update_cloud_usage(usage_out)
     return auth_result, eligible_result
 
 
@@ -449,10 +486,39 @@ def _reconcile_stale_pids(_status: dict[str, Any] | None = None) -> dict[str, An
     return load_cloud_status()
 
 
+def _load_live_pricing(auth_map: dict[str, tuple[bool, str]] | None = None) -> dict[str, dict[str, dict[str, Any]]]:
+    """Load cached live GPU pricing/stock per provider (hydrating once if missing & authed)."""
+    pricing: dict[str, dict[str, dict[str, Any]]] = {}
+    for pid, driver_cls in DRIVERS.items():
+        if not callable(getattr(driver_cls, "list_gpus", None)):
+            continue
+        cached = load_provider_gpu_cache(pid)
+        if not cached and auth_map is not None:
+            authed, _ = auth_map.get(pid, (False, ""))
+            if authed:
+                try:
+                    drv = get_driver(pid)
+                    gpus = drv.list_gpus()  # type: ignore[attr-defined]
+                    if isinstance(gpus, list) and gpus:
+                        save_provider_gpu_cache(pid, gpus)
+                        cached = load_provider_gpu_cache(pid)
+                except Exception:
+                    pass
+        if cached:
+            pricing[pid] = cached
+    return pricing
+
+
 def _refresh_list(catalog: CloudCatalog, _status: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     fresh = _reconcile_stale_pids()
     auth_map, eligible_map = _probe_providers()
-    entries = catalog.list_entries(auth_map, fresh.get("models") or {}, eligible_by_provider=eligible_map)
+    live_pricing = _load_live_pricing(auth_map)
+    entries = catalog.list_entries(
+        auth_map,
+        fresh.get("models") or {},
+        eligible_by_provider=eligible_map,
+        live_pricing_by_provider=live_pricing,
+    )
     save_cloud_list(entries)
     return entries
 
@@ -460,14 +526,64 @@ def _refresh_list(catalog: CloudCatalog, _status: dict[str, Any] | None = None) 
 def cmd_login(args: argparse.Namespace) -> int:
     driver = get_driver(args.provider)
     try:
-        driver.login()
+        if getattr(args, "key_stdin", False):
+            if not getattr(driver, "supports_api_key_login", False):
+                raise DriverError(f"{driver.display_name} does not support API key sign-in.")
+            raw_key = sys.stdin.readline().strip()
+            if not raw_key:
+                raise DriverError("API key cannot be empty.")
+            driver.login(api_key=raw_key)  # type: ignore[call-arg]
+        else:
+            driver.login()
     except DriverError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     catalog = load_catalog()
     status = load_cloud_status()
     _refresh_list(catalog, status)
+    collector = ENGINE_DIR / f"collector_{driver.id}.py"
+    if collector.is_file():
+        try:
+            subprocess.run(
+                [sys.executable, str(collector), "--write", "--force"],
+                capture_output=True,
+                timeout=20,
+                check=False,
+            )
+        except Exception:
+            pass
     print(f"Signed in to {driver.display_name}")
+    return 0
+
+
+def cmd_gpus(args: argparse.Namespace) -> int:
+    driver = get_driver(args.provider)
+    list_fn = getattr(driver, "list_gpus", None)
+    if not callable(list_fn):
+        print(f"Error: Provider '{driver.id}' does not expose a live GPU catalog.", file=sys.stderr)
+        return 1
+    try:
+        gpus = list_fn()
+    except DriverError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(gpus, indent=2))
+        return 0
+    if not gpus:
+        print(f"No GPUs returned by {driver.display_name}.")
+        return 0
+    print(f"{'GPU':<34} {'VRAM':>6} {'Secure':>8} {'Comm':>8} {'Spot':>8} {'Stock':<10}")
+    print("-" * 80)
+    for g in gpus:
+        sec = f"${g['secure_price']:.2f}" if isinstance(g.get("secure_price"), (int, float)) else "-"
+        com = f"${g['community_price']:.2f}" if isinstance(g.get("community_price"), (int, float)) else "-"
+        spot_val = g.get("minimum_bid_price")
+        if not isinstance(spot_val, (int, float)):
+            spot_val = g.get("community_spot_price") or g.get("secure_spot_price")
+        spot = f"${spot_val:.2f}" if isinstance(spot_val, (int, float)) else "-"
+        stock = str(g.get("stock_status") or "-")
+        print(f"{g['display_name']:<34} {str(g['memory_gb']) + 'GB':>6} {sec:>8} {com:>8} {spot:>8} {stock:<10}")
     return 0
 
 
@@ -517,7 +633,7 @@ def cmd_usage(args: argparse.Namespace) -> int:
             "error": snap.error,
             "fetched_ms": int(time.time() * 1000),
         }
-    save_cloud_usage(out)
+    update_cloud_usage(out)
     if args.json:
         print(json.dumps(out, indent=2))
     else:
@@ -627,7 +743,8 @@ def cmd_use(args: argparse.Namespace) -> int:
         print(f"Error: Unknown cloud recipe '{rid}'", file=sys.stderr)
         return 1
 
-    targets = catalog.targets_for(rid, provider=args.provider)
+    live_pricing = _load_live_pricing()
+    targets = catalog.targets_for(rid, provider=args.provider, live_pricing_by_provider=live_pricing)
     if not targets:
         print(f"Error: Recipe '{rid}' has no target for provider '{args.provider}'", file=sys.stderr)
         return 1
@@ -803,10 +920,14 @@ def cmd_use(args: argparse.Namespace) -> int:
             should_cancel=_is_cancelled,
         )
         # Always persist the newly created provider session_id before checking cancellation.
+        session_patch: dict[str, Any] = {"session_id": session.session_id, "log_path": session.log_path}
+        actual_cost = (session.meta or {}).get("cost_rate")
+        if isinstance(actual_cost, (int, float)) and float(actual_cost) > 0:
+            session_patch["cost_rate"] = round(float(actual_cost), 2)
         status = _update_model_entry(
             status,
             rid,
-            {"session_id": session.session_id, "log_path": session.log_path},
+            session_patch,
             expected_reservation=reservation_id,
         )
         if _is_cancelled():
@@ -1407,7 +1528,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_login = sub.add_parser("login", help="Authenticate with a cloud GPU provider")
     p_login.add_argument("provider", nargs="?", default="colab")
+    p_login.add_argument("--key-stdin", action="store_true", help="Read API key from stdin (for API-key providers)")
     p_login.set_defaults(func=cmd_login)
+
+    p_gpus = sub.add_parser("gpus", help="List live GPU catalog and pricing for a cloud provider")
+    p_gpus.add_argument("provider", nargs="?", default="runpod")
+    p_gpus.add_argument("--json", action="store_true")
+    p_gpus.set_defaults(func=cmd_gpus)
 
     p_list = sub.add_parser("list", help="List cloud recipes and availability")
     p_list.add_argument("--json", action="store_true")

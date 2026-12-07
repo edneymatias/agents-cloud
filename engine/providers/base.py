@@ -10,6 +10,21 @@ from typing import Any, Callable
 class DriverError(RuntimeError):
     """Raised when a cloud provider operation fails."""
 
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        capacity: bool = False,
+        cancelled: bool = False,
+        uncertain_session_id: str | None = None,
+        http_status: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.capacity = bool(capacity)
+        self.cancelled = bool(cancelled)
+        self.uncertain_session_id = uncertain_session_id
+        self.http_status = http_status
+
 
 @dataclass
 class UsageSnapshot:
@@ -57,6 +72,7 @@ class CloudDriver(ABC):
     id: str
     display_name: str
     cost_unit: str
+    supports_api_key_login: bool = False
 
     @abstractmethod
     def is_available(self) -> tuple[bool, str]:
@@ -89,6 +105,7 @@ class CloudDriver(ABC):
         gpu: str,
         recipe_id: str,
         on_progress: ProgressCallback | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> SessionHandle:
         """Allocate a remote GPU runtime and return a SessionHandle."""
 

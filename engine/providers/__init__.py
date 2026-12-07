@@ -2,9 +2,11 @@
 
 from .base import CloudDriver, DriverError, SessionHandle, TunnelHandle, UsageSnapshot
 from .colab import ColabDriver
+from .runpod import RunPodDriver
 
 DRIVERS = {
     "colab": ColabDriver,
+    "runpod": RunPodDriver,
 }
 
 
@@ -20,6 +22,7 @@ __all__ = [
     "ColabDriver",
     "DRIVERS",
     "DriverError",
+    "RunPodDriver",
     "SessionHandle",
     "TunnelHandle",
     "UsageSnapshot",

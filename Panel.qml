@@ -2318,198 +2318,16 @@ Panel {
             }
           }
 
-          // ---------- Cloud GPU models (omarchy-cloud-ai) ----------
+          // ---------- Ungrouped Cloud GPU models (fallback when provider section is hidden) ----------
           Repeater {
             id: cloudModelSections
-            model: root.indexShown ? cloudModels.cloudTextModels : []
+            model: root.indexShown ? cloudModels.orphanModels(root.providers) : []
 
-            Column {
-              id: cloudRow
+            CloudModelRow {
               required property var modelData
               width: column.width
-              spacing: Style.space(6)
-              readonly property bool running: modelData.unit === "active"
-              readonly property bool busy: modelData.unit === "activating" || modelData.unit === "deactivating"
-              readonly property bool failed: modelData.unit === "failed"
-              readonly property bool isCoding: String(modelData.kind || "text") === "text"
-              readonly property bool isDefaultCloud: running && isCoding && root.cloudDefaultRecipe === String(modelData.recipe || "")
-              readonly property bool makesOpen: running && isCoding && root.cloudMakesOpenRecipe === String(modelData.recipe || "")
-
-              HoverHandler {
-                id: cloudRowHover
-                onHoveredChanged: {
-                  if (!hovered && cloudRow.makesOpen) root.cloudMakesOpenRecipe = ""
-                }
-              }
-
-              PanelSeparator { foreground: root.foreground }
-
-              Item {
-                width: parent.width
-                implicitHeight: Math.max(cloudRowName.implicitHeight, cloudRowActions.implicitHeight)
-
-                ProviderIcon {
-                  id: cloudRowMark
-                  anchors.left: parent.left
-                  anchors.verticalCenter: parent.verticalCenter
-                  provider: ({ providerId: String(cloudRow.modelData.vendor || cloudRow.modelData.provider || "colab") })
-                  size: Style.font.icon
-                }
-
-                Text {
-                  id: cloudRowName
-                  anchors.left: cloudRowMark.right
-                  anchors.leftMargin: Style.space(8)
-                  anchors.right: cloudRowActions.left
-                  anchors.rightMargin: Style.space(8)
-                  anchors.verticalCenter: parent.verticalCenter
-                  textFormat: Text.PlainText
-                  text: String(cloudRow.modelData.name || cloudRow.modelData.recipe || "")
-                  color: root.foreground
-                  opacity: cloudRow.running || cloudRow.busy ? 1 : 0.65
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.body
-                  font.bold: true
-                  elide: Text.ElideRight
-                }
-
-                Row {
-                  id: cloudRowActions
-                  anchors.right: parent.right
-                  anchors.verticalCenter: parent.verticalCenter
-                  spacing: Style.space(4)
-
-                  PanelActionButton {
-                    outlined: true
-                    visible: cloudRow.running && cloudRow.isCoding && (cloudRow.isDefaultCloud || cloudRowHover.hovered)
-                    iconText: cloudRow.isDefaultCloud ? "󰓎" : "󰓒"
-                    tooltipText: cloudRow.isDefaultCloud
-                      ? Commons.I18n.t("agents.isDefault")
-                      : Commons.I18n.t("agents.makeDefault").arg(String(cloudRow.modelData.name || ""))
-                    foreground: cloudRow.isDefaultCloud ? Commons.Color.accent : root.foreground
-                    fontFamily: root.fontFamily
-                    onClicked: {
-                      root.cloudDefaultRecipe = cloudRow.isDefaultCloud ? "" : String(cloudRow.modelData.recipe || "")
-                    }
-                  }
-
-                  PanelActionButton {
-                    outlined: true
-                    visible: cloudRow.running && cloudRow.isCoding && !cloudRow.makesOpen && (cloudRowHover.hovered || cloudRow.isDefaultCloud)
-                    iconText: "󰙴"
-                    tooltipText: Commons.I18n.t("agents.makeSomethingWith").arg(String(cloudRow.modelData.name || ""))
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                    onClicked: root.cloudMakesOpenRecipe = String(cloudRow.modelData.recipe || "")
-                  }
-
-                  Row {
-                    visible: cloudRow.makesOpen
-                    spacing: Style.space(2)
-
-                    Repeater {
-                      model: root.starterPrompts
-
-                      PanelActionButton {
-                        outlined: true
-                        required property var modelData
-                        iconText: modelData.glyph
-                        tooltipText: Commons.I18n.t("agents.makeWith").arg(modelData.label.toLowerCase()).arg(String(cloudRow.modelData.name || ""))
-                        foreground: root.foreground
-                        fontFamily: root.fontFamily
-                        onClicked: {
-                          root.cloudMakesOpenRecipe = ""
-                          root.close()
-                          cloudModels.makeWithModel(cloudRow.modelData.recipe, modelData.kind)
-                        }
-                      }
-                    }
-                  }
-
-                  PanelActionButton {
-                    outlined: true
-                    visible: !cloudRow.running && !cloudRow.busy
-                    iconText: "󰅖"
-                    tooltipText: Commons.I18n.t("common.delete")
-                    foreground: root.dim
-                    fontFamily: root.fontFamily
-                    onClicked: {
-                      if (root.cloudDefaultRecipe === String(cloudRow.modelData.recipe || "")) root.cloudDefaultRecipe = ""
-                      cloudModels.removeModel(cloudRow.modelData.recipe)
-                    }
-                  }
-
-                  PanelActionButton {
-                    outlined: true
-                    iconText: cloudRow.running || cloudRow.busy ? "󰏤" : "󰐊"
-                    tooltipText: cloudRow.running || cloudRow.busy ? cloudStrings.t("cloud.stop") : cloudStrings.t("cloud.start")
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                    onClicked: {
-                      if (cloudRow.running || cloudRow.busy) {
-                        if (root.cloudDefaultRecipe === String(cloudRow.modelData.recipe || "")) root.cloudDefaultRecipe = ""
-                        cloudModels.stopModel(cloudRow.modelData.recipe)
-                      } else {
-                        cloudModels.startModel(cloudRow.modelData.recipe)
-                      }
-                    }
-                  }
-
-                  PanelActionButton {
-                    outlined: true
-                    visible: cloudRow.running
-                    readonly property string kind: String(cloudRow.modelData.kind || "text")
-                    iconText: kind === "image" || kind === "video" ? "󰋩" : kind === "music" ? "󰎈" : "󰆍"
-                    tooltipText: kind === "image" || kind === "video"
-                      ? cloudStrings.t("cloud.openFantasi")
-                      : kind === "music"
-                        ? cloudStrings.t("cloud.openFlowtunes")
-                        : String(cloudRow.modelData.name || "")
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                    onClicked: {
-                      cloudModels.launchAgent(cloudRow.modelData.recipe)
-                      root.close()
-                    }
-                  }
-                }
-              }
-
-              Text {
-                visible: !cloudRow.busy && !cloudRow.failed
-                width: parent.width
-                textFormat: Text.PlainText
-                text: cloudModels.factsFor(cloudRow.modelData)
-                color: root.dim
-                opacity: cloudRow.running ? 1 : 0.65
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                elide: Text.ElideRight
-              }
-
-              LocalMeterRow {
-                visible: cloudRow.busy
-                width: parent.width
-                meter: ({
-                  title: root.localizeCloudPhase(cloudRow.modelData),
-                  value: typeof cloudRow.modelData.progress === "number" ? cloudRow.modelData.progress : 0.15,
-                  rate: ""
-                })
-              }
-
-              TextLink {
-                visible: cloudRow.failed
-                width: Math.min(implicitWidth, parent.width)
-                text: root.localizeCloudError(cloudRow.modelData.error)
-                idleColor: root.urgent
-                hotColor: root.urgent
-                wrapMode: Text.Wrap
-                tooltip: cloudStrings.t("cloud.logs")
-                onClicked: {
-                  cloudModels.openLogs(cloudRow.modelData.recipe)
-                  root.close()
-                }
-              }
+              model: modelData
+              grouped: false
             }
           }
 
@@ -2638,7 +2456,7 @@ Panel {
     id: add
     spacing: Style.space(14)
     // The panel's key catcher can't see inside this component, so it asks here.
-    readonly property bool inputFocused: pasteField.activeFocus || addNameField.activeFocus
+    readonly property bool inputFocused: pasteField.activeFocus || addNameField.activeFocus || cloudApiKeyField.activeFocus
     property string selectedCloudProvider: root.selectedCloudProvider
     onVisibleChanged: {
       if (visible) selectedCloudProvider = root.selectedCloudProvider
@@ -3015,7 +2833,7 @@ Panel {
 
         Rectangle {
           id: cloudSignInBtn
-          visible: !cloudProviderView.authed
+          visible: !cloudProviderView.authed && cloudProviderView.info.authMode !== "apikey"
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
           implicitWidth: cloudSignInLabel.implicitWidth + Style.space(16)
@@ -3050,7 +2868,7 @@ Panel {
       }
 
       Text {
-        visible: !cloudProviderView.authed
+        visible: !cloudProviderView.authed && cloudProviderView.info.authMode !== "apikey"
         width: parent.width
         textFormat: Text.PlainText
         text: cloudStrings.t("cloud.signInColabDesc")
@@ -3058,6 +2876,105 @@ Panel {
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
         wrapMode: Text.Wrap
+      }
+
+      Column {
+        visible: !cloudProviderView.authed && cloudProviderView.info.authMode === "apikey"
+        width: parent.width
+        spacing: Style.space(8)
+
+        Text {
+          width: parent.width
+          textFormat: Text.PlainText
+          text: cloudStrings.t("cloud.signInRunPodDesc")
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+
+        TextField {
+          id: cloudApiKeyField
+          width: parent.width
+          placeholderText: Commons.I18n.t("agents.placeholderApiKey")
+          password: true
+          enabled: !cloudModels.keyLoginBusy
+          foreground: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.body
+          function submit() {
+            if (text.trim() === "" || cloudModels.keyLoginBusy) return
+            cloudModels.loginWithKey(add.selectedCloudProvider, text)
+          }
+          Keys.onReturnPressed: function(event) { submit(); event.accepted = true }
+          Keys.onEnterPressed: function(event) { submit(); event.accepted = true }
+          Keys.onEscapePressed: function(event) { add.selectedCloudProvider = ""; event.accepted = true }
+          onVisibleChanged: {
+            if (visible) {
+              cloudModels.keyLoginError = ""
+              forceActiveFocus()
+            } else {
+              text = ""
+            }
+          }
+        }
+
+        Row {
+          width: parent.width
+          spacing: Style.space(8)
+
+          Rectangle {
+            id: cloudApiKeySubmitBtn
+            implicitWidth: cloudApiKeySubmitLabel.implicitWidth + Style.space(18)
+            implicitHeight: cloudApiKeySubmitLabel.implicitHeight + Style.space(10)
+            radius: Style.cornerRadius
+            opacity: (cloudModels.keyLoginBusy || cloudApiKeyField.text.trim() === "") ? 0.5 : 1.0
+            color: cloudApiKeySubmitMouse.containsMouse ? root.alpha(Commons.Color.accent, 0.22) : root.alpha(Commons.Color.accent, 0.14)
+            border.width: Style.spacing.hairline
+            border.color: root.alpha(Commons.Color.accent, 0.45)
+
+            Text {
+              id: cloudApiKeySubmitLabel
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: cloudModels.keyLoginBusy ? cloudStrings.t("cloud.signingIn") : cloudStrings.t("cloud.signInAction")
+              color: Commons.Color.accent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+            }
+
+            MouseArea {
+              id: cloudApiKeySubmitMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: cloudApiKeyField.submit()
+            }
+          }
+        }
+
+        Text {
+          visible: cloudModels.keyLoginError !== ""
+          width: parent.width
+          textFormat: Text.PlainText
+          text: cloudModels.keyLoginError
+          color: root.urgent
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+      }
+
+      Text {
+        visible: cloudProviderView.authed && cloudProviderView.offers.length === 0
+        width: parent.width
+        textFormat: Text.PlainText
+        text: cloudStrings.t("cloud.connectedNoRecipes")
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.WordWrap
       }
 
       Repeater {
@@ -4148,6 +4065,246 @@ Panel {
       }
     }
 
+    // Cloud GPU recipes belonging to this provider, nested directly under its balance.
+    Item {
+      id: providerCloudGroup
+      readonly property var items: section.provider && section.provider.providerId
+        ? cloudModels.modelsForProvider(section.provider.providerId)
+        : []
+      visible: items.length > 0
+      width: parent.width
+      implicitHeight: providerCloudList.implicitHeight
+
+      Rectangle {
+        x: 0
+        y: Style.space(2)
+        width: Style.space(2)
+        height: Math.max(0, providerCloudList.implicitHeight - Style.space(4))
+        radius: 1
+        color: root.alpha(root.foreground, 0.16)
+      }
+
+      Column {
+        id: providerCloudList
+        x: Style.space(12)
+        width: parent.width - Style.space(12)
+        spacing: Style.space(10)
+
+        Repeater {
+          model: providerCloudGroup.items
+
+          CloudModelRow {
+            required property var modelData
+            required property int index
+            width: providerCloudList.width
+            model: modelData
+            grouped: true
+            showHairline: index > 0
+          }
+        }
+      }
+    }
+
+  }
+
+  component CloudModelRow: Column {
+    id: cloudRow
+    property var model: ({})
+    property bool grouped: false
+    property bool showHairline: false
+    spacing: Style.space(6)
+    readonly property bool running: model.unit === "active"
+    readonly property bool busy: model.unit === "activating" || model.unit === "deactivating"
+    readonly property bool failed: model.unit === "failed"
+    readonly property bool isCoding: String(model.kind || "text") === "text"
+    readonly property bool isDefaultCloud: running && isCoding && root.cloudDefaultRecipe === String(model.recipe || "")
+    readonly property bool makesOpen: running && isCoding && root.cloudMakesOpenRecipe === String(model.recipe || "")
+
+    HoverHandler {
+      id: cloudRowHover
+      onHoveredChanged: {
+        if (!hovered && cloudRow.makesOpen) root.cloudMakesOpenRecipe = ""
+      }
+    }
+
+    PanelSeparator {
+      visible: !cloudRow.grouped
+      foreground: root.foreground
+    }
+
+    Rectangle {
+      visible: cloudRow.grouped && cloudRow.showHairline
+      width: parent.width
+      height: Style.spacing.hairline
+      color: root.alpha(root.foreground, 0.08)
+    }
+
+    Item {
+      width: parent.width
+      implicitHeight: Math.max(cloudRowName.implicitHeight, cloudRowActions.implicitHeight)
+
+      ProviderIcon {
+        id: cloudRowMark
+        anchors.left: parent.left
+        anchors.verticalCenter: parent.verticalCenter
+        provider: ({ providerId: String(cloudRow.model.vendor || cloudRow.model.provider || "colab") })
+        size: Style.font.icon
+      }
+
+      Text {
+        id: cloudRowName
+        anchors.left: cloudRowMark.right
+        anchors.leftMargin: Style.space(8)
+        anchors.right: cloudRowActions.left
+        anchors.rightMargin: Style.space(8)
+        anchors.verticalCenter: parent.verticalCenter
+        textFormat: Text.PlainText
+        text: String(cloudRow.model.name || cloudRow.model.recipe || "")
+        color: root.foreground
+        opacity: cloudRow.running || cloudRow.busy ? 1 : 0.65
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+        font.bold: true
+        elide: Text.ElideRight
+      }
+
+      Row {
+        id: cloudRowActions
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: Style.space(4)
+
+        PanelActionButton {
+          outlined: true
+          visible: cloudRow.running && cloudRow.isCoding && (cloudRow.isDefaultCloud || cloudRowHover.hovered)
+          iconText: cloudRow.isDefaultCloud ? "󰓎" : "󰓒"
+          tooltipText: cloudRow.isDefaultCloud
+            ? Commons.I18n.t("agents.isDefault")
+            : Commons.I18n.t("agents.makeDefault").arg(String(cloudRow.model.name || ""))
+          foreground: cloudRow.isDefaultCloud ? Commons.Color.accent : root.foreground
+          fontFamily: root.fontFamily
+          onClicked: {
+            root.cloudDefaultRecipe = cloudRow.isDefaultCloud ? "" : String(cloudRow.model.recipe || "")
+          }
+        }
+
+        PanelActionButton {
+          outlined: true
+          visible: cloudRow.running && cloudRow.isCoding && !cloudRow.makesOpen && (cloudRowHover.hovered || cloudRow.isDefaultCloud)
+          iconText: "󰙴"
+          tooltipText: Commons.I18n.t("agents.makeSomethingWith").arg(String(cloudRow.model.name || ""))
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          onClicked: root.cloudMakesOpenRecipe = String(cloudRow.model.recipe || "")
+        }
+
+        Row {
+          visible: cloudRow.makesOpen
+          spacing: Style.space(2)
+
+          Repeater {
+            model: root.starterPrompts
+
+            PanelActionButton {
+              outlined: true
+              required property var modelData
+              iconText: modelData.glyph
+              tooltipText: Commons.I18n.t("agents.makeWith").arg(modelData.label.toLowerCase()).arg(String(cloudRow.model.name || ""))
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              onClicked: {
+                root.cloudMakesOpenRecipe = ""
+                root.close()
+                cloudModels.makeWithModel(cloudRow.model.recipe, modelData.kind)
+              }
+            }
+          }
+        }
+
+        PanelActionButton {
+          outlined: true
+          visible: !cloudRow.running && !cloudRow.busy
+          iconText: "󰅖"
+          tooltipText: Commons.I18n.t("common.delete")
+          foreground: root.dim
+          fontFamily: root.fontFamily
+          onClicked: {
+            if (root.cloudDefaultRecipe === String(cloudRow.model.recipe || "")) root.cloudDefaultRecipe = ""
+            cloudModels.removeModel(cloudRow.model.recipe)
+          }
+        }
+
+        PanelActionButton {
+          outlined: true
+          iconText: cloudRow.running || cloudRow.busy ? "󰏤" : "󰐊"
+          tooltipText: cloudRow.running || cloudRow.busy ? cloudStrings.t("cloud.stop") : cloudStrings.t("cloud.start")
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          onClicked: {
+            if (cloudRow.running || cloudRow.busy) {
+              if (root.cloudDefaultRecipe === String(cloudRow.model.recipe || "")) root.cloudDefaultRecipe = ""
+              cloudModels.stopModel(cloudRow.model.recipe)
+            } else {
+              cloudModels.startModel(cloudRow.model.recipe)
+            }
+          }
+        }
+
+        PanelActionButton {
+          outlined: true
+          visible: cloudRow.running
+          readonly property string kind: String(cloudRow.model.kind || "text")
+          iconText: kind === "image" || kind === "video" ? "󰋩" : kind === "music" ? "󰎈" : "󰆍"
+          tooltipText: kind === "image" || kind === "video"
+            ? cloudStrings.t("cloud.openFantasi")
+            : kind === "music"
+              ? cloudStrings.t("cloud.openFlowtunes")
+              : String(cloudRow.model.name || "")
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          onClicked: {
+            cloudModels.launchAgent(cloudRow.model.recipe)
+            root.close()
+          }
+        }
+      }
+    }
+
+    Text {
+      visible: !cloudRow.busy && !cloudRow.failed
+      width: parent.width
+      textFormat: Text.PlainText
+      text: cloudModels.factsFor(cloudRow.model, cloudRow.grouped)
+      color: root.dim
+      opacity: cloudRow.running ? 1 : 0.65
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+      elide: Text.ElideRight
+    }
+
+    LocalMeterRow {
+      visible: cloudRow.busy
+      width: parent.width
+      meter: ({
+        title: root.localizeCloudPhase(cloudRow.model),
+        value: typeof cloudRow.model.progress === "number" ? cloudRow.model.progress : 0.15,
+        rate: ""
+      })
+    }
+
+    TextLink {
+      visible: cloudRow.failed
+      width: Math.min(implicitWidth, parent.width)
+      text: root.localizeCloudError(cloudRow.model.error)
+      idleColor: root.urgent
+      hotColor: root.urgent
+      wrapMode: Text.Wrap
+      tooltip: cloudStrings.t("cloud.logs")
+      onClicked: {
+        cloudModels.openLogs(cloudRow.model.recipe)
+        root.close()
+      }
+    }
   }
 
   // A provider's mark, falling back to the bar glyph when it ships none.

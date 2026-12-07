@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from engine.providers.base import DriverError
 from engine.providers.colab import (
     ColabDriver,
     is_transient_colab_error,
@@ -124,7 +125,7 @@ class TestColabDriver(unittest.TestCase):
                 self.assertFalse((venv_dir / ".lockfile.sha256").exists())
 
     def test_bootstrap_backs_off_on_ssh_429(self) -> None:
-        from engine.providers.base import SessionHandle
+        from engine.providers.base import DriverError, SessionHandle
 
         with tempfile.TemporaryDirectory() as tmp:
             driver = ColabDriver(cli_bin="/usr/bin/true", log_dir=Path(tmp))
@@ -170,7 +171,92 @@ class TestColabDriver(unittest.TestCase):
             self.assertEqual(call_idx, 3)
             self.assertEqual(sleeps, [20, 35])
             self.assertIn("/content/omarchy-cloud/remote-watchdog.sh", seen_inputs[0])
+            self.assertIn("ClientAliveInterval 15", seen_inputs[0])
             self.assertIn("/unassign", seen_inputs[0])
+
+    def test_provision_typed_capacity_and_uncertain_timeout_handling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Transient 503 sets capacity=True.
+            drv = ColabDriver(cli_bin="/bin/true", retry_delays=())
+            drv.log_dir = Path(tmp) / "logs"
+            proc_503 = subprocess.CompletedProcess(["colab"], 1, stdout="", stderr="503 Service Unavailable")
+            with mock.patch.object(drv, "is_available", return_value=(True, "")):
+                with mock.patch.object(drv, "_run", return_value=proc_503):
+                    with self.assertRaises(DriverError) as ctx:
+                        drv.provision("L4", "ace-step")
+            self.assertTrue(ctx.exception.capacity)
+            self.assertIsNone(ctx.exception.uncertain_session_id)
+
+            # 2. Permanent 412 sets capacity=False.
+            proc_412 = subprocess.CompletedProcess(["colab"], 1, stdout="", stderr="HTTP 412 session limit reached")
+            with mock.patch.object(drv, "is_available", return_value=(True, "")):
+                with mock.patch.object(drv, "_run", return_value=proc_412):
+                    with self.assertRaises(DriverError) as ctx:
+                        drv.provision("L4", "ace-step")
+            self.assertFalse(ctx.exception.capacity)
+
+            # 3. Timeout with confirmed stop sets capacity=False and no uncertain_session_id.
+            with mock.patch.object(drv, "is_available", return_value=(True, "")):
+                with mock.patch.object(drv, "_run", side_effect=DriverError("timed out")):
+                    with mock.patch.object(drv, "stop") as m_stop:
+                        with self.assertRaises(DriverError) as ctx:
+                            drv.provision("L4", "ace-step")
+            m_stop.assert_called_once()
+            self.assertFalse(ctx.exception.capacity)
+            self.assertIsNone(ctx.exception.uncertain_session_id)
+
+            # 4. Timeout with failed stop sets capacity=False and preserves uncertain_session_id.
+            with mock.patch.object(drv, "is_available", return_value=(True, "")):
+                with mock.patch.object(drv, "_run", side_effect=DriverError("timed out")):
+                    with mock.patch.object(drv, "stop", side_effect=DriverError("offline")):
+                        with self.assertRaises(DriverError) as ctx:
+                            drv.provision("L4", "ace-step")
+            self.assertFalse(ctx.exception.capacity)
+            self.assertTrue(str(ctx.exception.uncertain_session_id or "").startswith("omarchy-ace-step-"))
+
+    def test_provision_should_cancel_stops_during_backoff_in_both_retry_branches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Branch A: transient 503 backoff interrupted by should_cancel.
+            drv = ColabDriver(cli_bin="/bin/true", retry_delays=(5, 10))
+            drv.log_dir = Path(tmp) / "logs"
+            calls = 0
+            cancel_state = [False]
+
+            def fake_run_503(*_a, **_kw):
+                nonlocal calls
+                calls += 1
+                cancel_state[0] = True
+                return subprocess.CompletedProcess(["colab"], 1, stdout="", stderr="503 Service Unavailable")
+
+            with mock.patch.object(drv, "is_available", return_value=(True, "")):
+                with mock.patch.object(drv, "_run", side_effect=fake_run_503):
+                    with mock.patch("engine.providers.colab.time.sleep"):
+                        with self.assertRaises(DriverError) as ctx:
+                            drv.provision("L4", "ace-step", should_cancel=lambda: cancel_state[0])
+            self.assertEqual(calls, 1)
+            self.assertTrue(ctx.exception.cancelled)
+            self.assertFalse(ctx.exception.capacity)
+
+            # Branch B: _run raising DriverError (timeout) backoff interrupted by should_cancel.
+            calls = 0
+            cancel_state = [False]
+
+            def fake_run_timeout(*_a, **_kw):
+                nonlocal calls
+                calls += 1
+                cancel_state[0] = True
+                raise DriverError("timed out")
+
+            with mock.patch.object(drv, "is_available", return_value=(True, "")):
+                with mock.patch.object(drv, "_run", side_effect=fake_run_timeout):
+                    with mock.patch.object(drv, "stop") as m_stop:
+                        with mock.patch("engine.providers.colab.time.sleep"):
+                            with self.assertRaises(DriverError) as ctx:
+                                drv.provision("L4", "ace-step", should_cancel=lambda: cancel_state[0])
+            self.assertEqual(calls, 1)
+            m_stop.assert_called_once()
+            self.assertTrue(ctx.exception.cancelled)
+            self.assertFalse(ctx.exception.capacity)
 
 
 if __name__ == "__main__":

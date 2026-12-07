@@ -22,16 +22,21 @@ Item {
   }
   readonly property string engineScript: pluginDir + "/engine/cloud_ai.py"
   readonly property string collectorScript: pluginDir + "/engine/collector_colab.py"
+  readonly property string runpodCollectorScript: pluginDir + "/engine/collector_runpod.py"
 
   property var cloudStatus: ({ models: {}, last: null })
   property var cloudRecipes: []
   property var cloudUsage: ({})
   property var cloudModels: cloudStatus && cloudStatus.models ? cloudStatus.models : ({})
+  property bool keyLoginBusy: false
+  property string keyLoginError: ""
 
   function providerBalanceText(providerId) {
     var entry = (cloudUsage || {})[String(providerId || "").toLowerCase()]
     if (!entry || typeof entry.remaining !== "number") return ""
-    return Commons.I18n.formatNumber(entry.remaining, 0) + " " + String(entry.unit || "CU")
+    var unit = String(entry.unit || "CU")
+    if (unit === "USD") return "$" + Commons.I18n.formatNumber(entry.remaining, 2)
+    return Commons.I18n.formatNumber(entry.remaining, 0) + " " + unit
   }
 
   readonly property var cloudTextModels: {
@@ -45,8 +50,45 @@ Item {
     return out
   }
 
+  function modelsForProvider(providerId) {
+    var pid = String(providerId || "").toLowerCase()
+    if (!pid) return []
+    var out = []
+    var list = cloudTextModels || []
+    for (var i = 0; i < list.length; i++) {
+      var m = list[i]
+      if (m && String(m.provider || "").toLowerCase() === pid) out.push(m)
+    }
+    return out
+  }
+
+  function orphanModels(providersList) {
+    var known = {}
+    var plist = providersList || []
+    for (var i = 0; i < plist.length; i++) {
+      var p = plist[i]
+      if (p && p.providerId) known[String(p.providerId).toLowerCase()] = true
+    }
+    var out = []
+    var list = cloudTextModels || []
+    for (var j = 0; j < list.length; j++) {
+      var m = list[j]
+      var pid = m ? String(m.provider || "").toLowerCase() : ""
+      if (m && !known[pid]) out.push(m)
+    }
+    return out
+  }
+
+  function formatCostRate(rate, unit) {
+    if (rate == null) return ""
+    var u = String(unit || "CU/h")
+    if (u === "USD/h") return "$" + Commons.I18n.formatNumber(rate, 2) + "/h"
+    return Commons.I18n.formatNumber(rate, 2) + " " + u
+  }
+
   readonly property var cloudProviders: [
-    { id: "colab", name: "Colab", fullName: "Google Colab", iconId: "colab" }
+    { id: "colab", name: "Colab", fullName: "Google Colab", iconId: "colab", authMode: "oauth" },
+    { id: "runpod", name: "RunPod", fullName: "RunPod", iconId: "runpod", authMode: "apikey" }
   ]
 
   function providerInfo(providerId) {
@@ -108,7 +150,7 @@ Item {
     if (item.decode_tok_s != null) parts.push(Commons.I18n.formatNumber(Math.round(item.decode_tok_s), 0) + " tok/s")
     if (item.context != null) parts.push(Commons.I18n.formatNumber(Math.round(Number(item.context) / 1024), 0) + "K")
     if (item.ctx != null && item.context == null) parts.push(Commons.I18n.formatNumber(Math.round(Number(item.ctx) / 1024), 0) + "K")
-    if (item.cost_rate != null) parts.push(Commons.I18n.formatNumber(item.cost_rate, 2) + " " + String(item.cost_unit || "CU/h"))
+    if (item.cost_rate != null) parts.push(formatCostRate(item.cost_rate, item.cost_unit))
     return parts.join(" · ")
   }
 
@@ -192,7 +234,56 @@ Item {
     command: forceNext
       ? ["python3", root.collectorScript, "--write", "--force"]
       : ["python3", root.collectorScript, "--write"]
-    onExited: forceNext = false
+    onExited: {
+      forceNext = false
+      root.refreshList()
+    }
+  }
+
+  Process {
+    id: runpodUsageRefreshProc
+    property bool forceNext: false
+    command: forceNext
+      ? ["python3", root.runpodCollectorScript, "--write", "--force"]
+      : ["python3", root.runpodCollectorScript, "--write"]
+    onExited: {
+      forceNext = false
+      root.refreshList()
+    }
+  }
+
+  Process {
+    id: keyLoginProc
+    property string targetProvider: "runpod"
+    property string pendingKey: ""
+    property string errBuf: ""
+    stdinEnabled: true
+    command: ["python3", root.engineScript, "login", targetProvider, "--key-stdin"]
+    stderr: SplitParser {
+      onRead: function(line) {
+        var clean = String(line || "").replace(/^Error:\s*/, "").trim()
+        if (clean !== "") keyLoginProc.errBuf = clean
+      }
+    }
+    onRunningChanged: {
+      if (running && pendingKey !== "") {
+        var k = pendingKey
+        pendingKey = ""
+        keyLoginProc.write(k + "\n")
+      }
+    }
+    onExited: function(exitCode) {
+      root.keyLoginBusy = false
+      if (exitCode === 0) {
+        root.keyLoginError = ""
+        usageFile.reload()
+        listFile.reload()
+        root.refreshUsage(true)
+      } else {
+        root.keyLoginError = errBuf !== "" ? errBuf : "Sign-in failed"
+      }
+      errBuf = ""
+    }
   }
 
   Timer {
@@ -213,9 +304,25 @@ Item {
   }
 
   function refreshUsage(force) {
-    if (usageRefreshProc.running) return
-    usageRefreshProc.forceNext = !!force
-    usageRefreshProc.running = true
+    if (!usageRefreshProc.running) {
+      usageRefreshProc.forceNext = !!force
+      usageRefreshProc.running = true
+    }
+    if (!runpodUsageRefreshProc.running) {
+      runpodUsageRefreshProc.forceNext = !!force
+      runpodUsageRefreshProc.running = true
+    }
+  }
+
+  function loginWithKey(providerId, apiKey) {
+    var key = String(apiKey || "").trim()
+    if (key === "" || keyLoginProc.running) return
+    keyLoginError = ""
+    keyLoginBusy = true
+    keyLoginProc.errBuf = ""
+    keyLoginProc.targetProvider = String(providerId || "runpod")
+    keyLoginProc.pendingKey = key
+    keyLoginProc.running = true
   }
 
   function startModel(recipeId) {
@@ -291,10 +398,12 @@ Item {
     ])
   }
 
-  function factsFor(item) {
+  function factsFor(item, omitProvider) {
     if (!item) return ""
     var parts = []
-    if (item.provider || item.gpu) {
+    if (omitProvider) {
+      if (item.gpu) parts.push(String(item.gpu))
+    } else if (item.provider || item.gpu) {
       var label = String(item.provider || "").toUpperCase()
       if (item.gpu) label = label ? (label + " " + item.gpu) : String(item.gpu)
       parts.push(label)
@@ -303,7 +412,7 @@ Item {
     if (item.decode_tok_s != null) parts.push(Commons.I18n.formatNumber(Math.round(item.decode_tok_s), 0) + " tok/s")
     if (item.context != null) parts.push(Commons.I18n.formatNumber(Math.round(Number(item.context) / 1024), 0) + "K")
     if (item.ctx != null && item.context == null) parts.push(Commons.I18n.formatNumber(Math.round(Number(item.ctx) / 1024), 0) + "K")
-    if (item.cost_rate != null) parts.push(Commons.I18n.formatNumber(item.cost_rate, 2) + " " + String(item.cost_unit || "CU/h"))
+    if (item.cost_rate != null) parts.push(formatCostRate(item.cost_rate, item.cost_unit))
     return parts.join(" · ")
   }
 

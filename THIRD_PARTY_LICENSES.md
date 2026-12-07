@@ -33,13 +33,14 @@ The GitHub Release `runtimes-v1` distributes static `x86_64` CUDA (`sm_80;sm_89;
 
 ---
 
-## 3. Upstream Binaries & CLIs Downloaded Directly (Not Redistributed)
+## 3. Upstream Binaries, CLIs & Remote Services (Not Redistributed)
 
-These tools are downloaded directly from their official upstream releases by the user's machine or remote GPU VM and verified against pinned SHA-256 hashes:
+These tools and container images are never redistributed by this repository; they are accessed directly from their official upstream sources by the user's machine or remote GPU session:
 
-- **TensorFold (`tensorfold-native` v1.3.8)** — https://github.com/ashhart/TensorFold — **Apache License 2.0**
-- **Ollama (`ollama` v0.40.19)** — https://github.com/ollama/ollama — **MIT License**
+- **TensorFold (`tensorfold-native` v1.3.8)** — https://github.com/ashhart/TensorFold — **Apache License 2.0** (downloaded directly from official release and verified via `sha256sum -c`)
+- **Ollama (`ollama` v0.40.19)** — https://github.com/ollama/ollama — **MIT License** (downloaded directly from official release and verified via `sha256sum -c`)
 - **`google-colab-cli` (v0.8.0)** — https://pypi.org/project/google-colab-cli/ — **Apache License 2.0** (installed on demand into an isolated venv via `engine/providers/colab-cli.requirements.txt` with `--require-hashes --no-deps`)
+- **RunPod REST API v2 & PyTorch Base Image (`runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404`)** — https://www.runpod.io — Called directly over HTTPS using Python's standard library (`urllib.request`, zero third-party RunPod SDK or CLI installed). Pods launched in the user's own RunPod account pull RunPod's official Ubuntu 24.04 + CUDA 12.8.1 + PyTorch 2.8.0 container image (components subject to their respective open-source licenses and the NVIDIA CUDA EULA); use of RunPod infrastructure is governed by the RunPod Terms of Service (https://www.runpod.io/legal/terms-of-service).
 
 ---
 
@@ -49,3 +50,9 @@ Model weights are never hosted or redistributed by this repository; they are dow
 
 - **Apache License 2.0:** `Inkling 2 Mini` (Thinking Machines) + `Inkling-2-Mini-DFlash2` (IncoAI), `Qwen3.8 Flash Next`, `Qwen3.8 27B`, `Qwen3-Coder 30B-A3B`, `Qwen3 14B`, `Qwen-Image 20B`, `ACE-Step 1.5 Turbo`.
 - **FLUX Non-Commercial License:** `FLUX.1 Dev` and `FLUX.2 Klein 4B` (Black Forest Labs — non-commercial personal/research use; commercial use requires a separate license from Black Forest Labs).
+
+---
+
+## 5. Trademarks & Provider Marks
+
+Product names, service names, and provider icons bundled in `assets/` (including Google Colab and RunPod) are trademarks or registered trademarks of their respective owners and are used solely to identify supported cloud GPU providers. This project is an independent open-source plugin and is not affiliated with, sponsored by, or endorsed by Google, RunPod, NVIDIA, or Hugging Face.

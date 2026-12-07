@@ -474,6 +474,93 @@ class TestStopAndPidSafety(unittest.TestCase):
         self.assertEqual(entry["unit"], "failed")
         self.assertEqual(entry["phase"], "stop_failed")
 
+    def test_cmd_usage_merges_single_provider_without_wiping_other_providers(self) -> None:
+        from engine.state import load_cloud_usage, save_cloud_usage
+
+        save_cloud_usage(
+            {
+                "colab": {
+                    "provider": "colab",
+                    "authenticated": True,
+                    "remaining": 500.0,
+                    "unit": "CU",
+                    "error": "",
+                }
+            }
+        )
+        fake_rp = mock.Mock()
+        fake_rp.usage.return_value = mock.Mock(
+            provider="runpod",
+            authenticated=True,
+            remaining=15.0,
+            total=None,
+            burn_rate_per_hour=0.0,
+            unit="USD",
+            eligible_gpus=[],
+            active_sessions=[],
+            error="",
+        )
+        args = mock.Mock(provider="runpod", json=True)
+        with mock.patch.object(cloud_ai, "get_driver", return_value=fake_rp):
+            rc = cloud_ai.cmd_usage(args)
+
+        self.assertEqual(rc, 0)
+        stored = load_cloud_usage()
+        self.assertIn("colab", stored)
+        self.assertTrue(stored["colab"]["authenticated"])
+        self.assertEqual(stored["colab"]["remaining"], 500.0)
+        self.assertIn("runpod", stored)
+        self.assertEqual(stored["runpod"]["remaining"], 15.0)
+
+    def test_cmd_login_key_stdin_rejects_oauth_provider_cleanly(self) -> None:
+        import io
+
+        args = mock.Mock(provider="colab", key_stdin=True)
+        err_buf = io.StringIO()
+        with mock.patch("sys.stderr", err_buf):
+            rc = cloud_ai.cmd_login(args)
+
+        self.assertEqual(rc, 1)
+        self.assertIn("Error:", err_buf.getvalue())
+        self.assertIn("API key", err_buf.getvalue())
+
+    def test_cmd_use_records_uncertain_session_id_and_never_provisions_second_pod(self) -> None:
+        fake_drv = mock.Mock()
+        fake_drv.check_availability.return_value = None
+        fake_drv.provision.side_effect = DriverError(
+            "RunPod pod pod_billable_42 did not expose direct SSH within 600s",
+            capacity=False,
+            uncertain_session_id="pod_billable_42",
+        )
+        args = mock.Mock(
+            recipe="inkling-2-mini-runpod",
+            provider="runpod",
+            detach=False,
+            idle_stop_minutes=15,
+            wait_for_gpu=600,
+        )
+        orig_alloc = cloud_ai._allocate_with_wait
+        with (
+            mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv),
+            mock.patch.object(
+                cloud_ai,
+                "_allocate_with_wait",
+                wraps=lambda *a, **kw: orig_alloc(*a, **{**kw, "driver_getter": lambda _p: fake_drv}),
+            ),
+            mock.patch.object(cloud_ai, "_load_live_pricing", return_value={}),
+            mock.patch.object(cloud_ai, "_notify"),
+        ):
+            rc = cloud_ai.cmd_use(args)
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(fake_drv.provision.call_count, 1)
+        st = cloud_ai.load_cloud_status()
+        entry = st["models"]["inkling-2-mini-runpod"]
+        self.assertEqual(entry["session_id"], "pod_billable_42")
+        self.assertEqual(entry["unit"], "failed")
+        self.assertEqual(entry["phase"], "stop_failed")
+        self.assertIn("pod_billable_42", st.get("unconfirmed_sessions") or {})
+
 
 if __name__ == "__main__":
     unittest.main()

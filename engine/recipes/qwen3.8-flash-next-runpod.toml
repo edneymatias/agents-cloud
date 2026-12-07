@@ -1,0 +1,44 @@
+name = "Qwen3.8 Flash Next"
+runtime = "tensorfold-x86-cuda"
+vendor = "qwen"
+architecture = "moe"
+reasoning = true
+input = ["text"]
+
+[[target]]
+provider = "runpod"
+gpu = "A100 PCIe"
+cost_rate = 1.19
+cost_unit = "USD/h"
+cold_start_s = 80
+
+[[target]]
+provider = "runpod"
+gpu = "A100 SXM"
+cost_rate = 1.39
+cost_unit = "USD/h"
+cold_start_s = 75
+
+[[target]]
+provider = "runpod"
+gpu = "RTX PRO 6000"
+cost_rate = 1.69
+cost_unit = "USD/h"
+cold_start_s = 70
+
+[[artifacts]]
+repo = "TensorFold/Qwen3.8-Flash-Next-MLX-4bit-MTP"
+license = "apache-2.0"
+dest = "model"
+
+[[variant]]
+default = true
+ctx = 131072
+peak_gpu_gib = 78.0
+
+[tunnel]
+local_port = 18112
+idle_stop_minutes = 15
+
+[server]
+args = ["--context", "131072"]

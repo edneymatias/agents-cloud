@@ -15,6 +15,21 @@ class TestCatalog(unittest.TestCase):
         self.assertIn("qwen3-14b-colab-t4", self.catalog.recipes)
         self.assertIn("flux2-klein-4b-colab", self.catalog.recipes)
         self.assertIn("ace-step-1.5-turbo-colab", self.catalog.recipes)
+        # v0.3.0 RunPod recipes
+        for rid in (
+            "inkling-2-mini-runpod",
+            "qwen3.8-27b-runpod",
+            "qwen3.8-flash-next-runpod",
+            "qwen3-coder-30b-runpod",
+            "ace-step-1.5-turbo-runpod",
+            "flux2-klein-4b-runpod",
+            "flux1-dev-runpod",
+            "qwen-image-20b-runpod",
+        ):
+            self.assertIn(rid, self.catalog.recipes)
+            targets = self.catalog.targets_for(rid, provider="runpod")
+            self.assertTrue(targets, f"Missing runpod targets in {rid}")
+            self.assertEqual(targets[0].get("cost_unit"), "USD/h")
 
     def test_eligible_gpu_filtering(self) -> None:
         entries = self.catalog.list_entries(
@@ -56,6 +71,13 @@ class TestCatalog(unittest.TestCase):
         self.assertTrue(self.catalog.is_best("qwen3-14b-colab-t4", "colab", "T4"))
         self.assertTrue(self.catalog.is_best("qwen-image-20b-colab", "colab", "G4"))
         self.assertTrue(self.catalog.is_best("ace-step-1.5-turbo-colab", "colab", "G4"))
+        # RunPod best recommendations
+        self.assertTrue(self.catalog.is_best("inkling-2-mini-runpod", "runpod", "A40"))
+        self.assertTrue(self.catalog.is_best("qwen3.8-flash-next-runpod", "runpod", "A100 PCIe"))
+        self.assertTrue(self.catalog.is_best("qwen3-coder-30b-runpod", "runpod", "RTX 4090"))
+        self.assertTrue(self.catalog.is_best("qwen-image-20b-runpod", "runpod", "RTX 4090"))
+        self.assertTrue(self.catalog.is_best("ace-step-1.5-turbo-runpod", "runpod", "RTX 4000 Ada"))
+        self.assertTrue(self.catalog.is_best("flux2-klein-4b-runpod", "runpod", "RTX 4000 Ada"))
 
     def test_list_entries_auth_and_measurements(self) -> None:
         entries = self.catalog.list_entries({"colab": (True, "")})
@@ -69,6 +91,37 @@ class TestCatalog(unittest.TestCase):
 
         unauthed = self.catalog.list_entries({"colab": (False, "Sign in first")})
         self.assertTrue(all(not e["available"] for e in unauthed))
+
+    def test_live_pricing_picks_cheapest_in_stock_gpu_and_preserves_best(self) -> None:
+        live_pricing = {
+            "runpod": {
+                "a40": {"cost_rate": 0.45, "available": True},
+                "rtx a6000": {"cost_rate": 0.31, "available": True},
+                "rtx pro 4500": {"cost_rate": 0.29, "available": False},
+                "l40": {"cost_rate": 0.69, "available": True},
+            }
+        }
+        entries = self.catalog.list_entries(
+            {"runpod": (True, "")},
+            live_pricing_by_provider=live_pricing,
+        )
+        by_id = {e["id"]: e for e in entries}
+        inkling = by_id["inkling-2-mini-runpod"]
+        # RTX PRO 4500 is cheaper ($0.29) but out of stock, so RTX A6000 ($0.31) wins over A40 ($0.45).
+        self.assertEqual(inkling["gpu"], "RTX A6000")
+        self.assertAlmostEqual(inkling["cost_rate"], 0.31)
+        # Wildcard gpu="*" in best.toml keeps Recommended even after dynamic GPU swap.
+        self.assertTrue(inkling["best"])
+
+        targets = self.catalog.targets_for("inkling-2-mini-runpod", provider="runpod", live_pricing_by_provider=live_pricing)
+        self.assertEqual(targets[0]["gpu"], "RTX A6000")
+        self.assertEqual(targets[1]["gpu"], "A40")
+        self.assertEqual(targets[-1]["gpu"], "RTX PRO 4500")
+
+    def test_best_wildcard_applies_when_exact_gpu_class_omits_kind(self) -> None:
+        # RTX 4090 class defines recipes & images, but omits music; wildcard gpu="*" names ace-step-1.5-turbo-runpod.
+        self.assertTrue(self.catalog.is_best("ace-step-1.5-turbo-runpod", "runpod", "RTX 4090"))
+        self.assertFalse(self.catalog.is_best("flux1-dev-runpod", "runpod", "RTX 4090"))
 
 
 if __name__ == "__main__":

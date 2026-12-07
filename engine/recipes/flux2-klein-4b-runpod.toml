@@ -1,0 +1,70 @@
+name = "FLUX.2 Klein 4B"
+vendor = "bfl"
+kind = "image"
+edit = true
+runtime = "sdcpp-x86-cuda"
+download_gib = 8.3
+
+[[target]]
+provider = "runpod"
+gpu = "RTX 4000 Ada"
+cost_rate = 0.20
+cost_unit = "USD/h"
+cold_start_s = 75
+warm_start_s = 12
+
+[[target]]
+provider = "runpod"
+gpu = "RTX 4090"
+cost_rate = 0.34
+cost_unit = "USD/h"
+cold_start_s = 65
+warm_start_s = 12
+
+[[target]]
+provider = "runpod"
+gpu = "RTX PRO 4000"
+cost_rate = 0.50
+cost_unit = "USD/h"
+cold_start_s = 75
+warm_start_s = 12
+
+[[target]]
+provider = "runpod"
+gpu = "L4"
+cost_rate = 0.44
+cost_unit = "USD/h"
+cold_start_s = 75
+warm_start_s = 12
+
+[[artifacts]]
+repo = "leejet/FLUX.2-klein-4B-GGUF"
+revision = "3b1f5a9dc3abb32238b053aeb3d823c30afdacbd"
+license = "apache-2.0"
+files = ["flux-2-klein-4b-Q8_0.gguf"]
+model = "flux-2-klein-4b-Q8_0.gguf"
+
+[[artifacts]]
+repo = "unsloth/Qwen3-4B-GGUF"
+revision = "22c9fc8a8c7700b76a1789366280a6a5a1ad1120"
+license = "apache-2.0"
+files = ["Qwen3-4B-Q8_0.gguf"]
+text_encoder = "Qwen3-4B-Q8_0.gguf"
+
+[[artifacts]]
+repo = "Comfy-Org/flux2-klein-4B"
+revision = "5b3abca5c0dc1ecd4eaf3340868d09063fc1c965"
+license = "apache-2.0"
+files = ["split_files/vae/flux2-vae.safetensors"]
+vae = "split_files/vae/flux2-vae.safetensors"
+
+[[variant]]
+peak_ram_gib = 12
+peak_gpu_gib = 12
+
+[tunnel]
+local_port = 1234
+idle_stop_minutes = 15
+
+[server]
+args = ["--cfg-scale", "1.0", "--steps", "4", "--sampling-method", "euler"]

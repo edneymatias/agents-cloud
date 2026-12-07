@@ -26,3 +26,33 @@ music = ["ace-step-1.5-turbo-colab"]
 provider = "colab"
 gpu = "T4"
 recipes = ["qwen3-14b-colab-t4"]
+
+[[class]]
+provider = "runpod"
+gpu = "A40"
+recipes = ["inkling-2-mini-runpod", "qwen3.8-27b-runpod"]
+
+[[class]]
+provider = "runpod"
+gpu = "A100 PCIe"
+recipes = ["qwen3.8-flash-next-runpod"]
+
+[[class]]
+provider = "runpod"
+gpu = "RTX 4090"
+recipes = ["qwen3-coder-30b-runpod"]
+images = ["qwen-image-20b-runpod", "flux1-dev-runpod"]
+
+[[class]]
+provider = "runpod"
+gpu = "RTX 4000 Ada"
+images = ["flux2-klein-4b-runpod"]
+music = ["ace-step-1.5-turbo-runpod"]
+
+# Fallback wildcard so dynamic cheapest-GPU switches on RunPod preserve the Recommended pick.
+[[class]]
+provider = "runpod"
+gpu = "*"
+recipes = ["inkling-2-mini-runpod"]
+images = ["qwen-image-20b-runpod"]
+music = ["ace-step-1.5-turbo-runpod"]

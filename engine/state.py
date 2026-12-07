@@ -21,6 +21,78 @@ def _config_root() -> Path:
     return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "omarchy"
 
 
+def _cache_root() -> Path:
+    return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "omarchy"
+
+
+def cloud_cache_dir() -> Path:
+    return _cache_root() / "cloud-models"
+
+
+def save_provider_gpu_cache(provider: str, gpus: list[dict[str, Any]]) -> Path:
+    """Persist a provider's latest live GPU catalog (pricing + stock) atomically."""
+    pid = str(provider or "").strip().lower()
+    path = cloud_cache_dir() / "gpus" / f"{pid}.json"
+    payload = {
+        "schema": 1,
+        "provider": pid,
+        "fetched_ms": int(time.time() * 1000),
+        "gpus": gpus,
+    }
+    write_atomic(path, json.dumps(payload, indent=2) + "\n")
+    return path
+
+
+def load_provider_gpu_cache(provider: str, max_age_s: float = 1800.0) -> dict[str, dict[str, Any]]:
+    """Return a lookup map (lowercased gpu display_name/id -> live pricing & availability)."""
+    pid = str(provider or "").strip().lower()
+    if not pid:
+        return {}
+    path = cloud_cache_dir() / "gpus" / f"{pid}.json"
+    data = read_json(path, default={})
+    if not isinstance(data, dict):
+        return {}
+    fetched_ms = data.get("fetched_ms")
+    if max_age_s > 0 and isinstance(fetched_ms, (int, float)):
+        age_s = (time.time() * 1000 - float(fetched_ms)) / 1000.0
+        if age_s > max_age_s:
+            return {}
+    raw_gpus = data.get("gpus")
+    if not isinstance(raw_gpus, list):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for g in raw_gpus:
+        if not isinstance(g, dict):
+            continue
+        com_p = g.get("community_price")
+        sec_p = g.get("secure_price")
+        com_ok = bool(g.get("community_cloud")) and isinstance(com_p, (int, float)) and float(com_p) > 0
+        sec_ok = bool(g.get("secure_cloud")) and isinstance(sec_p, (int, float)) and float(sec_p) > 0
+        if com_ok and sec_ok:
+            best_price: float | None = min(float(com_p), float(sec_p))
+        elif com_ok:
+            best_price = float(com_p)
+        elif sec_ok:
+            best_price = float(sec_p)
+        else:
+            best_price = None
+        stock = str(g.get("stock_status") or "").strip().upper()
+        available = stock != "NONE"
+        entry = {
+            "id": str(g.get("id") or ""),
+            "display_name": str(g.get("display_name") or g.get("id") or ""),
+            "cost_rate": round(best_price, 2) if best_price is not None else None,
+            "community_price": round(float(com_p), 2) if isinstance(com_p, (int, float)) and float(com_p) > 0 else None,
+            "secure_price": round(float(sec_p), 2) if isinstance(sec_p, (int, float)) and float(sec_p) > 0 else None,
+            "available": available,
+            "stock_status": stock,
+        }
+        for key in (entry["display_name"].lower(), entry["id"].lower()):
+            if key:
+                out[key] = entry
+    return out
+
+
 def cloud_state_dir() -> Path:
     return _state_root() / "cloud-models"
 
@@ -131,10 +203,31 @@ def save_cloud_list(entries: list[dict[str, Any]]) -> None:
     write_atomic(sdir / "list.json", json.dumps(entries, indent=2) + "\n")
 
 
+def load_cloud_usage() -> dict[str, Any]:
+    data = read_json(cloud_state_dir() / "usage.json", default={})
+    return data if isinstance(data, dict) else {}
+
+
 def save_cloud_usage(usage_map: dict[str, Any]) -> None:
     sdir = cloud_state_dir()
     sdir.mkdir(parents=True, exist_ok=True)
-    write_atomic(sdir / "usage.json", json.dumps(usage_map, indent=2) + "\n")
+    with (sdir / "usage.lock").open("a+", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        write_atomic(sdir / "usage.json", json.dumps(usage_map, indent=2) + "\n")
+
+
+def update_cloud_usage(updates: dict[str, Any]) -> dict[str, Any]:
+    """Merge per-provider usage snapshots into usage.json under an exclusive flock."""
+    sdir = cloud_state_dir()
+    sdir.mkdir(parents=True, exist_ok=True)
+    with (sdir / "usage.lock").open("a+", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = load_cloud_usage()
+        merged = dict(current)
+        for pid, entry in updates.items():
+            merged[str(pid)] = entry
+        write_atomic(sdir / "usage.json", json.dumps(merged, indent=2) + "\n")
+    return merged
 
 
 def _to_agent_local_model_record(rid: str, entry: dict[str, Any]) -> dict[str, Any]:
