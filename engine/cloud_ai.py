@@ -1258,6 +1258,14 @@ def _stop_one(rid: str, status: dict[str, Any], *, cancel_wait_s: float = 3.0) -
             )
         except _ReservationLostError:
             pass
+        if session_id:
+            def _clear_unconfirmed(rec: dict[str, Any]) -> None:
+                bucket = rec.get("unconfirmed_sessions")
+                if not isinstance(bucket, dict) or str(session_id) not in bucket:
+                    raise NoOpMutation()
+                bucket.pop(str(session_id), None)
+
+            mutate_cloud_status(_clear_unconfirmed, sync_bridge=False)
         return True, ""
 
     # Preserve session_id and surface the failure so the user can retry stopping a billable session.
