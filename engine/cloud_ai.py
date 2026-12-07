@@ -1158,7 +1158,13 @@ def cmd_use(args: argparse.Namespace) -> int:
         signal.signal(signal.SIGINT, prev_sigint)
 
 
-def _stop_one(rid: str, status: dict[str, Any], *, cancel_wait_s: float = 3.0) -> tuple[bool, str]:
+def _stop_one(
+    rid: str,
+    status: dict[str, Any],
+    *,
+    cancel_wait_s: float = 3.0,
+    confirm_clear: bool = False,
+) -> tuple[bool, str]:
     stop_token = secrets.token_hex(8)
 
     def _begin_stop(rec: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
@@ -1228,8 +1234,11 @@ def _stop_one(rid: str, status: dict[str, Any], *, cancel_wait_s: float = 3.0) -
         try:
             get_driver(str(provider_id)).stop(str(session_id))
         except Exception as exc:
-            stop_ok = False
-            stop_err = str(exc) or "Remote stop failed"
+            if confirm_clear and str(session_id).startswith("name:") and getattr(exc, "uncertain_not_found", False):
+                stop_ok = True
+            else:
+                stop_ok = False
+                stop_err = str(exc) or "Remote stop failed"
 
     if stop_ok:
         try:
@@ -1298,7 +1307,7 @@ def _stop_one(rid: str, status: dict[str, Any], *, cancel_wait_s: float = 3.0) -
     return False, stop_err
 
 
-def _retry_unconfirmed_sessions(rid_filter: set[str] | None = None) -> bool:
+def _retry_unconfirmed_sessions(rid_filter: set[str] | None = None, *, confirm_clear: bool = False) -> bool:
     """Retry stopping any orphaned unconfirmed sessions saved under status['unconfirmed_sessions']."""
     cur = load_cloud_status()
     bucket = dict(cur.get("unconfirmed_sessions") or {})
@@ -1318,8 +1327,11 @@ def _retry_unconfirmed_sessions(rid_filter: set[str] | None = None) -> bool:
             get_driver(str(pid)).stop(str(sid))
             cleared.append(sid)
         except Exception as exc:
-            all_ok = False
-            print(f"Error: Failed to confirm stop for orphaned session {sid}: {exc}", file=sys.stderr)
+            if confirm_clear and str(sid).startswith("name:") and getattr(exc, "uncertain_not_found", False):
+                cleared.append(sid)
+            else:
+                all_ok = False
+                print(f"Error: Failed to confirm stop for orphaned session {sid}: {exc}", file=sys.stderr)
     if cleared:
         def _drop_cleared(rec: dict[str, Any]) -> None:
             b = rec.get("unconfirmed_sessions")
@@ -1333,6 +1345,7 @@ def _retry_unconfirmed_sessions(rid_filter: set[str] | None = None) -> bool:
 def cmd_stop(args: argparse.Namespace) -> int:
     catalog = load_catalog()
     status = load_cloud_status()
+    confirm_clear = bool(getattr(args, "confirm_clear", False))
     targets = args.recipes or [
         rid
         for rid, m in (status.get("models") or {}).items()
@@ -1344,11 +1357,11 @@ def cmd_stop(args: argparse.Namespace) -> int:
     ]
     failed = False
     for rid in targets:
-        ok, err = _stop_one(rid, load_cloud_status())
+        ok, err = _stop_one(rid, load_cloud_status(), confirm_clear=confirm_clear)
         if not ok:
             failed = True
             print(f"Error: Failed to confirm stop for {rid}: {err}", file=sys.stderr)
-    if not _retry_unconfirmed_sessions(set(args.recipes) if args.recipes else None):
+    if not _retry_unconfirmed_sessions(set(args.recipes) if args.recipes else None, confirm_clear=confirm_clear):
         failed = True
     _refresh_list(catalog, load_cloud_status())
     return 1 if failed else 0
@@ -1576,6 +1589,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_stop = sub.add_parser("stop", help="Stop running cloud GPU models")
     p_stop.add_argument("recipes", nargs="*")
+    p_stop.add_argument(
+        "--confirm-clear",
+        action="store_true",
+        help="Explicitly resolve an uncertain pod-name record after verifying in the provider dashboard",
+    )
     p_stop.set_defaults(func=cmd_stop)
 
     p_rm = sub.add_parser("remove", help="Stop and remove a cloud model from the panel")

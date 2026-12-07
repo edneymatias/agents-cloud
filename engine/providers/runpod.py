@@ -46,14 +46,6 @@ def _cache_root() -> Path:
     return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "omarchy"
 
 
-def _pod_name_timestamp(pod_name: str) -> int | None:
-    """Extract the unix epoch timestamp embedded in `omarchy-<recipe>-<ts>-<hex>`."""
-    parts = str(pod_name or "").rsplit("-", 2)
-    if len(parts) == 3 and parts[1].isdigit():
-        return int(parts[1])
-    return None
-
-
 def _append_log(log_path: Path, text: str) -> None:
     """Best-effort diagnostic log write; never abort provisioning or lose a created Pod ID."""
     try:
@@ -1041,13 +1033,15 @@ nohup /workspace/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SEC
                 for pid in matches:
                     self.stop(pid)
                 return
-            created_ts = _pod_name_timestamp(pod_name)
-            if created_ts is not None and (time.time() - created_ts) < CREATE_RECONCILE_WINDOW_S:
-                raise DriverError(
-                    f"RunPod pod {pod_name} is still within the creation reconciliation window; retry stop shortly.",
-                    capacity=False,
-                )
-            return
+            # Never treat an empty name lookup as proof that no pod was created;
+            # retain the pending record until provider termination is confirmed or
+            # the user explicitly resolves it with `stop <recipe> --confirm-clear`.
+            err = DriverError(
+                f"No RunPod pod named {pod_name} found to confirm termination — verify in the RunPod dashboard, then run `stop <recipe> --confirm-clear` to resolve.",
+                capacity=False,
+            )
+            setattr(err, "uncertain_not_found", True)
+            raise err
         try:
             self._request("DELETE", f"/v2/pods/{urllib.parse.quote(session_id, safe='')}")
         except DriverError as exc:
