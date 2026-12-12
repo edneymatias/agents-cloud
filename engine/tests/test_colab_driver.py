@@ -31,6 +31,46 @@ class TestColabDriver(unittest.TestCase):
         self.assertAlmostEqual(snap.total or 0.0, 200.0)
         self.assertAlmostEqual(snap.burn_rate_per_hour or 0.0, 10.05)
 
+    def test_parse_usage_ignores_cli_update_banner_and_semver(self) -> None:
+        banner = (
+            "\n"
+            "[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)\n"
+            "[colab] Run 'colab update' to update.\n"
+            '[colab] To silence this check, set "enable_update_check": false in ~/.config/colab-cli/settings.json\n'
+            "\n"
+        )
+        raw = banner + "Current balance: 600.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n"
+        empty_sessions = banner + "[colab] No active sessions found on server.\n"
+        snap = parse_colab_usage_output(raw, empty_sessions)
+        self.assertTrue(snap.authenticated)
+        self.assertAlmostEqual(snap.remaining or 0.0, 600.00)
+        self.assertAlmostEqual(snap.burn_rate_per_hour or 0.0, 0.00)
+        self.assertEqual(snap.active_sessions, [])
+
+        # Even without `[colab]` prefix, version lines like "available: 0.8.1" must not match as balance.
+        unprefixed = "A new version is available: 0.8.1\nAvailable: 0.8.1\nCompute units balance: 184.50 CU\n"
+        snap2 = parse_colab_usage_output(unprefixed, "")
+        self.assertAlmostEqual(snap2.remaining or 0.0, 184.50)
+
+        # JSON payload after an update banner still parses cleanly.
+        banner_json = banner + '{"remaining": 42.5, "burn_rate": 1.5}'
+        snap3 = parse_colab_usage_output(banner_json, "[]")
+        self.assertAlmostEqual(snap3.remaining or 0.0, 42.5)
+        self.assertAlmostEqual(snap3.burn_rate_per_hour or 0.0, 1.5)
+
+    def test_parse_bracketed_sessions_with_banner(self) -> None:
+        sessions = (
+            "\n"
+            "[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)\n"
+            "[colab] Run 'colab update' to update.\n\n"
+            "[omarchy-glm-123] m-s-abc123 | Hardware: G4 | Shape: STANDARD | Variant: GPU\n"
+        )
+        snap = parse_colab_usage_output("Current balance: 590.00 compute units\nUsage rate: 10.00/hr\n", sessions)
+        self.assertAlmostEqual(snap.remaining or 0.0, 590.00)
+        self.assertEqual(len(snap.active_sessions), 1)
+        self.assertEqual(snap.active_sessions[0]["id"], "omarchy-glm-123")
+        self.assertEqual(snap.active_sessions[0]["endpoint"], "m-s-abc123")
+
     def test_transient_503_detection(self) -> None:
         self.assertTrue(is_transient_colab_error("HTTP 503 Service Unavailable"))
         self.assertTrue(is_transient_colab_error("429 Too Many Requests"))

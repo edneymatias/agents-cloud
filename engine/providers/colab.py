@@ -28,6 +28,16 @@ from .base import (
 DEFAULT_RETRY_DELAYS = (5,)
 
 
+def _strip_colab_notice_lines(text: str) -> str:
+    """Drop `[colab] ...` status/update-banner lines emitted to stdout by google-colab-cli."""
+    lines = [
+        ln
+        for ln in (text or "").splitlines()
+        if not (ln.lstrip().startswith("[colab]") and "| Hardware:" not in ln)
+    ]
+    return "\n".join(lines).strip()
+
+
 def parse_colab_usage_output(usage_text: str, sessions_text: str = "") -> UsageSnapshot:
     """Parse `colab usage` and `colab sessions` output into a UsageSnapshot.
 
@@ -42,9 +52,10 @@ def parse_colab_usage_output(usage_text: str, sessions_text: str = "") -> UsageS
     sessions: list[dict[str, Any]] = []
 
     raw_usage = (usage_text or "").strip()
-    if raw_usage.startswith("{"):
+    clean_usage = _strip_colab_notice_lines(usage_text)
+    if clean_usage.startswith("{"):
         try:
-            data = json.loads(raw_usage)
+            data = json.loads(clean_usage)
             for key in ("remaining", "balance", "compute_units", "computeUnits", "ccuBalance"):
                 if isinstance(data.get(key), (int, float)):
                     remaining = float(data[key])
@@ -62,17 +73,17 @@ def parse_colab_usage_output(usage_text: str, sessions_text: str = "") -> UsageS
 
     if remaining is None:
         m = re.search(
-            r"(?:balance|remaining|available|compute\s+units?)[^\n0-9-]*([0-9]+(?:\.[0-9]+)?)\s*(?:cu|ccu|units?)?",
-            raw_usage,
-            re.IGNORECASE,
+            r"^\s*(?:(?:current|paid|compute\s+units?)\s+)*(?:balance|remaining|available|compute\s+units?)\b[^\n0-9-]*([0-9]+(?:\.[0-9]+)?)(?!\.\d)\s*(?:cu|ccu|compute\s+units?|units?)?",
+            clean_usage,
+            re.IGNORECASE | re.MULTILINE,
         )
         if m:
             remaining = float(m.group(1))
 
     if total is None:
         m = re.search(
-            r"(?:total|quota|included|of)\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:cu|ccu|units?)",
-            raw_usage,
+            r"(?:total|quota|included|of)\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)(?!\.\d)\s*(?:cu|ccu|units?)",
+            clean_usage,
             re.IGNORECASE,
         )
         if m:
@@ -80,27 +91,34 @@ def parse_colab_usage_output(usage_text: str, sessions_text: str = "") -> UsageS
 
     if burn_rate is None:
         m = re.search(
-            r"(?:usage\s+rate|burn\s+rate|consumption\s+rate|rate)[^\n0-9-]*([0-9]+(?:\.[0-9]+)?)\s*(?:(?:cu|ccu)\s*)?/\s*h",
-            raw_usage,
+            r"(?:usage\s+rate|burn\s+rate|consumption\s+rate|rate)[^\n0-9-]*([0-9]+(?:\.[0-9]+)?)(?!\.\d)\s*(?:(?:cu|ccu)\s*)?/\s*h",
+            clean_usage,
             re.IGNORECASE,
         )
         if m:
             burn_rate = float(m.group(1))
 
-    raw_sessions = (sessions_text or "").strip()
+    raw_sessions = _strip_colab_notice_lines(sessions_text)
+    parsed_json_sessions = False
     if raw_sessions.startswith("[") or raw_sessions.startswith("{"):
         try:
             parsed = json.loads(raw_sessions)
             if isinstance(parsed, list):
                 sessions = [s for s in parsed if isinstance(s, dict)]
+                parsed_json_sessions = True
             elif isinstance(parsed, dict) and isinstance(parsed.get("sessions"), list):
                 sessions = [s for s in parsed["sessions"] if isinstance(s, dict)]
+                parsed_json_sessions = True
         except json.JSONDecodeError:
             pass
-    elif raw_sessions:
+    if raw_sessions and not parsed_json_sessions:
         for line in raw_sessions.splitlines():
             stripped = line.strip()
             if not stripped or stripped.lower().startswith(("session", "name", "id", "---", "no active")):
+                continue
+            m_sess = re.match(r"^\[([^\]]+)\]\s+(\S+)", stripped)
+            if m_sess:
+                sessions.append({"id": m_sess.group(1), "endpoint": m_sess.group(2), "raw": stripped})
                 continue
             parts = stripped.split()
             if parts:
@@ -851,7 +869,7 @@ nohup /content/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SECON
         proc = self._run(["status", "-s", session_id], timeout=20)
         if proc.returncode != 0:
             return "inactive"
-        text = (proc.stdout or "").lower()
+        text = _strip_colab_notice_lines(proc.stdout or "").lower()
         if any(tok in text for tok in ("running", "active", "connected", "ready")):
             return "active"
         if any(tok in text for tok in ("starting", "allocating", "connecting", "pending")):
