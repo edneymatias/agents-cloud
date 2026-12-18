@@ -873,7 +873,7 @@ PY
 ABSENT=0
 while true; do
   sleep 30
-  if pgrep -f 'sshd(-session)?:.*@(notty|pts)' >/dev/null 2>&1; then
+  if pgrep -f '^sshd(-session)?:[[:space:]]+[a-zA-Z0-9._-]+(@(notty|pts)|[[:space:]]*$)' >/dev/null 2>&1; then
     ABSENT=0
   else
     ABSENT=$((ABSENT + 30))

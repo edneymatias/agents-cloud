@@ -494,6 +494,8 @@ class IdleWatchdogProxy:
                     self.on_tick()
                 except Exception:
                     pass
+                if self._stop_event.is_set():
+                    break
 
             with self._lock:
                 active = self._active_connections
