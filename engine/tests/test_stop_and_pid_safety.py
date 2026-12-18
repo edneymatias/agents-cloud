@@ -474,6 +474,54 @@ class TestStopAndPidSafety(unittest.TestCase):
         self.assertEqual(entry["unit"], "failed")
         self.assertEqual(entry["phase"], "stop_failed")
 
+    def test_reconcile_cleans_up_when_tunnel_dies_while_watchdog_survives(self) -> None:
+        status = {
+            "schema": 1,
+            "models": {
+                "ace-step-1.5-turbo-runpod": {
+                    "recipe": "ace-step-1.5-turbo-runpod",
+                    "name": "ACE-Step 1.5 Turbo",
+                    "provider": "runpod",
+                    "session_id": "pod-died-1",
+                    "unit": "active",
+                    "phase": "ready",
+                    "watchdog_pid": 88888,
+                    "watchdog_pid_start": 555,
+                    "tunnel_pid": 77777,
+                    "tunnel_pid_start": 444,
+                    "internal_port": 33849,
+                }
+            },
+            "providers": {},
+            "last": "ace-step-1.5-turbo-runpod",
+        }
+        save_cloud_status(status, sync_bridge=False)
+        fake_drv = mock.Mock()
+        killed: list[tuple[str, str]] = []
+
+        def fake_pid_matches(pid, start, role=None, **_kw):
+            # Watchdog is still alive, but the SSH tunnel died remotely.
+            if role == "watchdog" and pid == 88888 and start == 555:
+                return True
+            return False
+
+        def fake_terminate(entry, pid_key, role, rid=None):
+            killed.append((pid_key, role))
+
+        with mock.patch.object(cloud_ai, "_pid_matches", side_effect=fake_pid_matches):
+            with mock.patch.object(cloud_ai, "_terminate_worker", side_effect=fake_terminate):
+                with mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv):
+                    updated = cloud_ai._reconcile_stale_pids()
+
+        fake_drv.stop.assert_called_once_with("pod-died-1")
+        self.assertIn(("watchdog_pid", "watchdog"), killed)
+        entry = updated["models"]["ace-step-1.5-turbo-runpod"]
+        self.assertEqual(entry["unit"], "inactive")
+        self.assertEqual(entry["phase"], "stopped")
+        self.assertIsNone(entry["session_id"])
+        self.assertIsNone(entry["watchdog_pid"])
+        self.assertIsNone(entry["tunnel_pid"])
+
     def test_cmd_usage_merges_single_provider_without_wiping_other_providers(self) -> None:
         from engine.state import load_cloud_usage, save_cloud_usage
 

@@ -298,6 +298,99 @@ class TestColabDriver(unittest.TestCase):
             self.assertTrue(ctx.exception.cancelled)
             self.assertFalse(ctx.exception.capacity)
 
+    def test_remote_watchdog_detects_ssh_dash_n_in_both_providers(self) -> None:
+        import re
+
+        for rel in ("engine/providers/colab.py", "engine/providers/runpod.py"):
+            src = Path(rel).read_text(encoding="utf-8")
+            m = re.search(r"pgrep -f '([^']+)'", src)
+            self.assertIsNotNone(m, f"Missing sshd pgrep pattern in {rel}")
+            pat = m.group(1)
+            # Translate POSIX [[:space:]] to Python \s for regex verification.
+            py_pat = re.compile(pat.replace("[[:space:]]", r"\s"))
+            # Authenticated `ssh -N` (no session channel -> no @notty/@pts) MUST match.
+            for should_match in (
+                "sshd: root",
+                "sshd: root   ",
+                "sshd-session: root",
+                "sshd: root@notty",
+                "sshd-session: root@notty",
+                "sshd: root@pts/0",
+                "sshd-session: root@pts/12",
+            ):
+                self.assertTrue(py_pat.search(should_match), f"{rel} failed to match {should_match!r}")
+            # Master listener and pre-auth children MUST NOT match.
+            for should_not_match in (
+                "/usr/sbin/sshd -D",
+                "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups",
+                "sshd: [accepted]",
+                "sshd-session: [accepted]",
+                "sshd: root [net]",
+                "sshd: root [priv]",
+            ):
+                self.assertFalse(py_pat.search(should_not_match), f"{rel} falsely matched {should_not_match!r}")
+
+    def test_open_tunnel_exits_when_colab_session_missing_never_auto_creates(self) -> None:
+        import os
+        import stat
+        import time
+
+        from engine.providers.base import SessionHandle
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_colab = tmp_path / "colab"
+            ssh_invoked = tmp_path / "ssh_invoked"
+            fake_colab.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [ "$1" = "status" ]; then\n'
+                '  echo "[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)"\n'
+                "  echo \"[colab] Session 'omarchy-dead-1' not found.\"\n"
+                "  exit 0\n"
+                "fi\n"
+                f'touch "{ssh_invoked}"\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake_colab.chmod(fake_colab.stat().st_mode | stat.S_IXUSR)
+
+            key_path = tmp_path / "id_ed25519"
+            key_path.write_text("dummy", encoding="utf-8")
+
+            drv = ColabDriver(cli_bin=str(fake_colab))
+            drv.log_dir = tmp_path / "logs"
+            sess = SessionHandle(
+                provider="colab",
+                session_id="omarchy-dead-1",
+                gpu="L4",
+                recipe_id="qwen3",
+                remote_port=8090,
+                local_port=18100,
+                started_ms=1,
+                log_path=str(tmp_path / "logs" / "qwen3.log"),
+            )
+            with mock.patch.object(drv, "ensure_ssh_key", return_value=key_path):
+                tun = drv.open_tunnel(sess, remote_port=8090, local_port=48163)
+
+            # Wait briefly for the wrapper to observe the missing session and exit cleanly.
+            deadline = time.monotonic() + 5.0
+            exited = False
+            while time.monotonic() < deadline:
+                try:
+                    pid, _status = os.waitpid(tun.pid, os.WNOHANG)
+                    if pid == tun.pid:
+                        exited = True
+                        break
+                except ChildProcessError:
+                    exited = True
+                    break
+                time.sleep(0.05)
+
+            self.assertTrue(exited, "Colab tunnel wrapper must exit when session is missing on server")
+            self.assertFalse(ssh_invoked.exists(), "Colab tunnel wrapper must never invoke `colab ssh` on missing session")
+            log_text = Path(sess.log_path).read_text(encoding="utf-8")
+            self.assertIn("Colab session ended on server", log_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -399,6 +399,35 @@ class TestWatchdog(unittest.TestCase):
             proxy_stall.stop()
             stall_srv.close()
 
+    def test_on_tick_stop_breaks_watch_loop_before_idle_warning(self) -> None:
+        warned = threading.Event()
+        idled = threading.Event()
+        proxy_ref: list[IdleWatchdogProxy] = []
+
+        def stop_on_first_tick() -> None:
+            if proxy_ref:
+                proxy_ref[0].stop()
+
+        proxy = IdleWatchdogProxy(
+            listen_port=0,
+            target_port=1,
+            recipe_name="DeadTunnel",
+            idle_timeout_s=0.2,
+            warn_before_s=0.1,
+            on_warn=lambda _r: warned.set(),
+            on_idle=lambda: idled.set(),
+            on_tick=stop_on_first_tick,
+            poll_interval_s=0.05,
+        )
+        proxy_ref.append(proxy)
+        try:
+            proxy.start()
+            proxy.wait()
+            self.assertFalse(warned.is_set(), "on_warn must not fire after on_tick stops proxy")
+            self.assertFalse(idled.is_set(), "on_idle must not fire after on_tick stops proxy")
+        finally:
+            proxy.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -353,6 +353,21 @@ def _reconcile_stale_pids(_status: dict[str, Any] | None = None) -> dict[str, An
     reconciliation into freshly locked status.json ONLY if the affected worker, reservation,
     cancellation flag, and session ID still match what was observed.
     """
+    def _active_workers_dead(entry: dict[str, Any], rid_val: str) -> bool:
+        wd_dead = not _pid_matches(
+            entry.get("watchdog_pid"), entry.get("watchdog_pid_start"), "watchdog", rid=rid_val
+        )
+        tpid = entry.get("tunnel_pid")
+        tun_dead = tpid is not None and not _pid_matches(
+            tpid,
+            entry.get("tunnel_pid_start"),
+            "tunnel",
+            rid=rid_val,
+            session_id=entry.get("session_id"),
+            internal_port=entry.get("internal_port"),
+        )
+        return wd_dead or tun_dead
+
     snapshot = load_cloud_status()
     candidates: list[tuple[str, dict[str, Any], str]] = []
     for rid, m in (snapshot.get("models") or {}).items():
@@ -367,9 +382,7 @@ def _reconcile_stale_pids(_status: dict[str, Any] | None = None) -> dict[str, An
             and m.get("runner_pid") is None
             and not _pid_matches(m.get("stopper_pid"), m.get("stopper_pid_start"), "stopper", rid=rid)
         )
-        dead_active = unit == "active" and not _pid_matches(
-            m.get("watchdog_pid"), m.get("watchdog_pid_start"), "watchdog", rid=rid
-        )
+        dead_active = unit == "active" and _active_workers_dead(m, rid)
         if dead_activating:
             candidates.append((rid, dict(m), "activating"))
         elif dead_deactivating:
@@ -384,6 +397,7 @@ def _reconcile_stale_pids(_status: dict[str, Any] | None = None) -> dict[str, An
         expected_runner = (observed.get("runner_pid"), observed.get("runner_pid_start"))
         expected_stopper = (observed.get("stopper_pid"), observed.get("stopper_pid_start"))
         expected_watchdog = (observed.get("watchdog_pid"), observed.get("watchdog_pid_start"))
+        expected_tunnel = (observed.get("tunnel_pid"), observed.get("tunnel_pid_start"))
         expected_cancel = bool(observed.get("cancel_requested"))
         pid = observed.get("provider")
 
@@ -426,6 +440,7 @@ def _reconcile_stale_pids(_status: dict[str, Any] | None = None) -> dict[str, An
                 and (cur.get("runner_pid"), cur.get("runner_pid_start")) == expected_runner
                 and (cur.get("stopper_pid"), cur.get("stopper_pid_start")) == expected_stopper
                 and (cur.get("watchdog_pid"), cur.get("watchdog_pid_start")) == expected_watchdog
+                and (cur.get("tunnel_pid"), cur.get("tunnel_pid_start")) == expected_tunnel
                 and bool(cur.get("cancel_requested")) == expected_cancel
             )
             still_dead = (
@@ -441,7 +456,7 @@ def _reconcile_stale_pids(_status: dict[str, Any] | None = None) -> dict[str, An
                 )
                 or (
                     kind_dead == "active"
-                    and not _pid_matches(cur.get("watchdog_pid"), cur.get("watchdog_pid_start"), "watchdog", rid=rid)
+                    and _active_workers_dead(cur, rid)
                 )
             )
             if not (same_identity and still_dead):
@@ -456,6 +471,10 @@ def _reconcile_stale_pids(_status: dict[str, Any] | None = None) -> dict[str, An
                     }
                     return
                 raise NoOpMutation()
+
+            if kind_dead == "active":
+                _terminate_worker(cur, "watchdog_pid", "watchdog", rid=rid)
+                _terminate_worker(cur, "tunnel_pid", "tunnel", rid=rid)
 
             updated = dict(cur)
             updated["progress"] = None
@@ -1540,6 +1559,46 @@ def cmd_watchdog(args: argparse.Namespace) -> int:
         remote_api_key = sys.stdin.readline().strip()
     _, local_api_key = ensure_api_key()
 
+    tunnel_ticks = [0]
+    my_pid = os.getpid()
+
+    def on_watchdog_tick() -> None:
+        keep_bridge_synced()
+        tunnel_ticks[0] += 1
+        if tunnel_ticks[0] % 5 != 0:
+            return
+        cur_entry = (load_cloud_status().get("models") or {}).get(args.recipe) or {}
+        if cur_entry.get("unit") != "active" or cur_entry.get("watchdog_pid") != my_pid:
+            return
+        tpid = cur_entry.get("tunnel_pid")
+        if tpid is None:
+            return
+        if _pid_matches(
+            tpid,
+            cur_entry.get("tunnel_pid_start"),
+            "tunnel",
+            rid=args.recipe,
+            session_id=cur_entry.get("session_id"),
+            internal_port=cur_entry.get("internal_port"),
+        ):
+            return
+        ok, err = _stop_one(args.recipe, load_cloud_status())
+        if ok:
+            _notify(
+                f"{name} disconnected",
+                "Remote GPU session ended (SSH tunnel closed).",
+                image=provider_icon,
+            )
+        else:
+            _notify(
+                f"{name} disconnected (stop unconfirmed)",
+                f"SSH tunnel closed, but remote stop failed ({err}). Click Stop to retry.",
+                urgency="critical",
+                glyph="󰀪",
+                image=provider_icon,
+            )
+        proxy.stop()
+
     proxy = IdleWatchdogProxy(
         listen_port=args.listen_port,
         target_port=args.target_port,
@@ -1547,7 +1606,7 @@ def cmd_watchdog(args: argparse.Namespace) -> int:
         idle_timeout_s=float(args.idle_stop_minutes) * 60.0,
         on_idle=handle_idle,
         on_warn=handle_warn,
-        on_tick=keep_bridge_synced,
+        on_tick=on_watchdog_tick,
         hold_dir=hold_dir,
         local_api_key=local_api_key if remote_api_key else "",
         remote_api_key=remote_api_key,

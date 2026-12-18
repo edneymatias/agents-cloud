@@ -708,7 +708,7 @@ TBE_ADDR="${TBE_ADDR:-172.28.0.1:8011}"
 ABSENT=0
 while true; do
   sleep 30
-  if pgrep -f 'sshd(-session)?:.*@(notty|pts)' >/dev/null 2>&1; then
+  if pgrep -f '^sshd(-session)?:[[:space:]]+[a-zA-Z0-9._-]+(@(notty|pts)|[[:space:]]*$)' >/dev/null 2>&1; then
     ABSENT=0
   else
     ABSENT=$((ABSENT + 30))
@@ -849,8 +849,23 @@ nohup /content/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SECON
             f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
             "root@colab",
         ]
-        # Auto-reconnecting wrapper so transient Colab WebSocket drops or banner timeouts self-heal.
-        loop_script = f"trap 'exit 0' TERM INT; while true; do {shlex.join(ssh_args)}; sleep 2; done"
+        status_cmd = shlex.join([binary, "status", "-s", session.session_id])
+        session_tag = f"[{session.session_id}]"
+        # Auto-reconnecting wrapper for transient Colab WebSocket drops, guarded by
+        # `colab status -s <session>` so a disappeared GPU runtime exits the tunnel
+        # instead of letting `colab ssh --proxy-mode` auto-create an empty CPU VM.
+        loop_script = (
+            "trap 'exit 0' TERM INT; "
+            "while true; do "
+            f"out=$({status_cmd} 2>&1); rc=$?; "
+            'if [ "$rc" -eq 0 ]; then '
+            f'case "$out" in *{shlex.quote(session_tag)}*) ;; '
+            "*) echo '[omarchy] Colab session ended on server; stopping tunnel.'; exit 1 ;; esac; "
+            "else sleep 5; continue; fi; "
+            f"{shlex.join(ssh_args)}; "
+            "sleep 2; "
+            "done"
+        )
         with log_file.open("a", encoding="utf-8") as lf:
             lf.write(f"\n--- Tunnel started: 127.0.0.1:{local_port} -> remote:{remote_port} ---\n")
             proc = subprocess.Popen(

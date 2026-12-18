@@ -322,7 +322,7 @@ class RunPodDriverTests(unittest.TestCase):
         self.assertIn("ClientAliveCountMax 4", script)
         self.assertIn("/workspace/omarchy-cloud/remote-watchdog.sh", script)
         self.assertIn("runpodctl remove pod", script)
-        self.assertIn("sshd(-session)?:.*@(notty|pts)", script)
+        self.assertIn("^sshd(-session)?:[[:space:]]+[a-zA-Z0-9._-]+(@(notty|pts)|[[:space:]]*$)", script)
         self.assertNotIn("rpa_valid", script)
 
     def test_open_tunnel_uses_dedicated_key_and_loopback_forward(self) -> None:
