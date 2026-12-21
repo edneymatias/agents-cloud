@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "SSH oturumu meşgul — günlükler için tıklayın",
   "cloud.err.startTimeout": "Başlatma zaman aşımına uğradı — günlükler için tıklayın",
   "cloud.err.startFailed": "Başlatma başarısız — günlükler için tıklayın",
+  "cloud.err.stopUnconfirmed": "Durdurma doğrulanmadı — otomatik olarak yeniden deneniyor (günlükler için tıklayın)",
   "cloud.phase.waitingGpu": "GPU bekleniyor...",
   "cloud.phase.checkingCache": "İkili önbellek kontrol ediliyor",
   "cloud.phase.sshReset": "SSH yeniden bağlanıyor..."

@@ -174,6 +174,8 @@ Item {
     return false
   }
 
+  property var _lastUnitMap: ({})
+
   FileView {
     id: statusFile
     path: root.home + "/.local/state/omarchy/cloud-models/status.json"
@@ -183,7 +185,21 @@ Item {
     onLoaded: {
       try {
         var parsed = JSON.parse(text())
-        if (parsed && typeof parsed === "object") root.cloudStatus = parsed
+        if (parsed && typeof parsed === "object") {
+          root.cloudStatus = parsed
+          var nextUnits = {}
+          var models = parsed.models || {}
+          var changed = false
+          for (var rid in models) {
+            var u = String((models[rid] && models[rid].unit) || "inactive")
+            nextUnits[rid] = u
+            if (root._lastUnitMap[rid] !== undefined && root._lastUnitMap[rid] !== u) {
+              changed = true
+            }
+          }
+          root._lastUnitMap = nextUnits
+          if (changed) root.refreshUsage(true)
+        }
       } catch (e) {}
     }
     onLoadFailed: root.cloudStatus = ({ models: {}, last: null })
@@ -408,6 +424,7 @@ Item {
       if (item.gpu) label = label ? (label + " " + item.gpu) : String(item.gpu)
       parts.push(label)
     }
+    if (item.unit === "active" && String(item.cloud || "").toUpperCase() === "COMMUNITY") parts.push("Community")
     if (item.memory_gib != null) parts.push(Commons.I18n.formatNumber(item.memory_gib, 0) + " GB")
     if (item.decode_tok_s != null) parts.push(Commons.I18n.formatNumber(Math.round(item.decode_tok_s), 0) + " tok/s")
     if (item.context != null) parts.push(Commons.I18n.formatNumber(Math.round(Number(item.context) / 1024), 0) + "K")

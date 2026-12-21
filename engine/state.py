@@ -68,12 +68,11 @@ def load_provider_gpu_cache(provider: str, max_age_s: float = 1800.0) -> dict[st
         sec_p = g.get("secure_price")
         com_ok = bool(g.get("community_cloud")) and isinstance(com_p, (int, float)) and float(com_p) > 0
         sec_ok = bool(g.get("secure_cloud")) and isinstance(sec_p, (int, float)) and float(sec_p) > 0
-        if com_ok and sec_ok:
-            best_price: float | None = min(float(com_p), float(sec_p))
+        # Prefer Secure Cloud pricing (primary pool); fall back to Community only for Community-only GPUs.
+        if sec_ok:
+            best_price: float | None = float(sec_p)
         elif com_ok:
             best_price = float(com_p)
-        elif sec_ok:
-            best_price = float(sec_p)
         else:
             best_price = None
         stock = str(g.get("stock_status") or "").strip().upper()
@@ -82,6 +81,8 @@ def load_provider_gpu_cache(provider: str, max_age_s: float = 1800.0) -> dict[st
             "id": str(g.get("id") or ""),
             "display_name": str(g.get("display_name") or g.get("id") or ""),
             "cost_rate": round(best_price, 2) if best_price is not None else None,
+            "secure_cloud": bool(g.get("secure_cloud")),
+            "community_cloud": bool(g.get("community_cloud")),
             "community_price": round(float(com_p), 2) if isinstance(com_p, (int, float)) and float(com_p) > 0 else None,
             "secure_price": round(float(sec_p), 2) if isinstance(sec_p, (int, float)) and float(sec_p) > 0 else None,
             "available": available,
@@ -264,6 +265,8 @@ def _to_agent_local_model_record(rid: str, entry: dict[str, Any]) -> dict[str, A
     }
     if kind == "music":
         rec["vocals"] = bool(entry.get("vocals", True))
+    if kind == "video" and entry.get("max_seconds"):
+        rec["max_seconds"] = int(entry["max_seconds"])
     return rec
 
 

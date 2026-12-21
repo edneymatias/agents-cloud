@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "SSH-session optaget — klik for logs",
   "cloud.err.startTimeout": "Timeout ved opstart — klik for logs",
   "cloud.err.startFailed": "Opstart mislykkedes — klik for logs",
+  "cloud.err.stopUnconfirmed": "Stop ikke bekræftet — prøver igen automatisk (klik for logfiler)",
   "cloud.phase.waitingGpu": "Venter på GPU...",
   "cloud.phase.checkingCache": "Tjekker binær cache",
   "cloud.phase.sshReset": "Genopretter SSH..."

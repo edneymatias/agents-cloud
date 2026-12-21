@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "SSH 会话忙碌 — 点击查看日志",
   "cloud.err.startTimeout": "启动超时 — 点击查看日志",
   "cloud.err.startFailed": "启动失败 — 点击查看日志",
+  "cloud.err.stopUnconfirmed": "未确认停止 — 正在自动重试（点击查看日志）",
   "cloud.phase.waitingGpu": "正在等待 GPU...",
   "cloud.phase.checkingCache": "正在检查二进制缓存",
   "cloud.phase.sshReset": "正在重连 SSH..."

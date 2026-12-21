@@ -123,6 +123,24 @@ class TestCatalog(unittest.TestCase):
         self.assertTrue(self.catalog.is_best("ace-step-1.5-turbo-runpod", "runpod", "RTX 4090"))
         self.assertFalse(self.catalog.is_best("flux1-dev-runpod", "runpod", "RTX 4090"))
 
+    def test_new_omarchy_recipes_z_image_and_minimax_video_loaded(self) -> None:
+        for rid in (
+            "z-image-turbo-colab",
+            "z-image-turbo-runpod",
+            "minimax-h3-colab",
+            "minimax-h3-runpod",
+        ):
+            self.assertIn(rid, self.catalog.recipes)
+        entries = self.catalog.list_entries({"colab": (True, ""), "runpod": (True, "")})
+        by_id = {e["id"]: e for e in entries}
+        self.assertEqual(by_id["z-image-turbo-runpod"]["kind"], "image")
+        self.assertEqual(by_id["z-image-turbo-runpod"]["vendor"], "alibaba")
+        self.assertEqual(by_id["minimax-h3-runpod"]["kind"], "video")
+        self.assertEqual(by_id["minimax-h3-runpod"]["vendor"], "minimax")
+        self.assertEqual(by_id["minimax-h3-runpod"]["max_seconds"], 5)
+        self.assertTrue(by_id["minimax-h3-runpod"]["best"])
+        self.assertTrue(by_id["minimax-h3-colab"]["best"])
+
 
 if __name__ == "__main__":
     unittest.main()

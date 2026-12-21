@@ -37,26 +37,42 @@ class CloudCatalog:
             allowed = {g.upper() for g in eligible_gpus}
             targets = [t for t in targets if str(t.get("gpu", "")).upper() in allowed]
         if live_pricing_by_provider and targets:
-            ranked: list[tuple[int, float, int, dict[str, Any]]] = []
+            ranked: list[tuple[int, int, float, int, dict[str, Any]]] = []
             any_live = False
             for idx, t in enumerate(targets):
                 prov = str(t.get("provider", "")).lower()
                 gpu_key = str(t.get("gpu", "")).strip().lower()
                 live_map = live_pricing_by_provider.get(prov) or {}
                 info = live_map.get(gpu_key)
-                in_stock = True
+                # 0 = confirmed in-stock in live catalog, 1 = not present in live catalog, 2 = confirmed out-of-stock.
+                stock_rank = 0
+                has_secure = True
                 if isinstance(info, dict):
                     any_live = True
                     live_rate = info.get("cost_rate")
                     if isinstance(live_rate, (int, float)) and float(live_rate) > 0:
                         t["cost_rate"] = round(float(live_rate), 2)
+                    if "secure_price" in info:
+                        t["secure_price"] = info.get("secure_price")
+                    if "community_price" in info:
+                        t["community_price"] = info.get("community_price")
+                    if "secure_cloud" in info:
+                        has_secure = bool(info.get("secure_cloud"))
+                        t["secure_cloud"] = has_secure
+                    if "community_cloud" in info:
+                        t["community_cloud"] = bool(info.get("community_cloud"))
                     in_stock = bool(info.get("available", True))
+                    t["available"] = in_stock
+                    stock_rank = 0 if in_stock else 2
+                elif live_map:
+                    any_live = True
+                    stock_rank = 1
                 rate_val = t.get("cost_rate")
                 eff_rate = float(rate_val) if isinstance(rate_val, (int, float)) and float(rate_val) > 0 else 999999.0
-                ranked.append((0 if in_stock else 1, eff_rate, idx, t))
+                ranked.append((stock_rank, 0 if has_secure else 1, eff_rate, idx, t))
             if any_live:
-                ranked.sort(key=lambda item: (item[0], item[1], item[2]))
-                targets = [item[3] for item in ranked]
+                ranked.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+                targets = [item[4] for item in ranked]
         return targets
 
     def target_for(
@@ -149,34 +165,36 @@ class CloudCatalog:
             state = active_models.get(rid) or {}
             unit = str(state.get("unit") or "inactive")
 
-            entries.append(
-                {
-                    "id": rid,
-                    "kind": self.recipe_kind(recipe),
-                    "edit": bool(recipe.get("edit", False)),
-                    "vocals": bool(recipe.get("vocals", True)) if self.recipe_kind(recipe) == "music" else False,
-                    "name": str(recipe.get("name", rid)),
-                    "runtime": runtime_id,
-                    "vendor": str(recipe.get("vendor", provider)),
-                    "architecture": str(recipe.get("architecture", "")),
-                    "provider": provider,
-                    "gpu": gpu,
-                    "cost_rate": target.get("cost_rate"),
-                    "cost_unit": str(target.get("cost_unit", "CU/h")),
-                    "cold_start_s": target.get("cold_start_s", 600),
-                    "warm_start_s": target.get("warm_start_s", 30),
-                    "installed": rid in active_models,
-                    "available": bool(authed),
-                    "reason": "" if authed else reason,
-                    "best": self.is_best(rid, provider, gpu),
-                    "active": unit == "active",
-                    "memory_gib": measured.get("memory_gib", variant.get("peak_gpu_gib")),
-                    "download_gib": recipe.get("download_gib"),
-                    "context": variant.get("ctx"),
-                    "decode_tok_s": measured.get("decode_tok_s"),
-                    "prefill_tok_s": measured.get("prefill_tok_s"),
-                }
-            )
+            video_cfg = recipe.get("video") if isinstance(recipe.get("video"), dict) else None
+            entry_dict: dict[str, Any] = {
+                "id": rid,
+                "kind": self.recipe_kind(recipe),
+                "edit": bool(recipe.get("edit", False)),
+                "vocals": bool(recipe.get("vocals", True)) if self.recipe_kind(recipe) == "music" else False,
+                "name": str(recipe.get("name", rid)),
+                "runtime": runtime_id,
+                "vendor": str(recipe.get("vendor", provider)),
+                "architecture": str(recipe.get("architecture", "")),
+                "provider": provider,
+                "gpu": gpu,
+                "cost_rate": target.get("cost_rate"),
+                "cost_unit": str(target.get("cost_unit", "CU/h")),
+                "cold_start_s": target.get("cold_start_s", 600),
+                "warm_start_s": target.get("warm_start_s", 30),
+                "installed": rid in active_models,
+                "available": bool(authed),
+                "reason": "" if authed else reason,
+                "best": self.is_best(rid, provider, gpu),
+                "active": unit == "active",
+                "memory_gib": measured.get("memory_gib", variant.get("peak_gpu_gib")),
+                "download_gib": recipe.get("download_gib"),
+                "context": variant.get("ctx"),
+                "decode_tok_s": measured.get("decode_tok_s"),
+                "prefill_tok_s": measured.get("prefill_tok_s"),
+            }
+            if video_cfg and isinstance(video_cfg.get("max_seconds"), (int, float)):
+                entry_dict["max_seconds"] = int(video_cfg["max_seconds"])
+            entries.append(entry_dict)
         return entries
 
 

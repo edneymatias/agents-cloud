@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "SSH सत्र व्यस्त है — लॉग के लिए क्लिक करें",
   "cloud.err.startTimeout": "स्टार्टअप समय समाप्त — लॉग के लिए क्लिक करें",
   "cloud.err.startFailed": "स्टार्टअप विफल — लॉग के लिए क्लिक करें",
+  "cloud.err.stopUnconfirmed": "बंद होने की पुष्टि नहीं हुई — स्वचालित रूप से पुनः प्रयास जारी है (लॉग के लिए क्लिक करें)",
   "cloud.phase.waitingGpu": "GPU की प्रतीक्षा...",
   "cloud.phase.checkingCache": "बाइनरी कैश जांचा जा रहा है",
   "cloud.phase.sshReset": "SSH पुनः कनेक्ट हो रहा है..."

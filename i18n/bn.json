@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "SSH session busy — click for logs",
   "cloud.err.startTimeout": "Startup timed out — click for logs",
   "cloud.err.startFailed": "Startup failed — click for logs",
+  "cloud.err.stopUnconfirmed": "বন্ধ হওয়া নিশ্চিত হয়নি — স্বয়ংক্রিয়ভাবে আবার চেষ্টা করা হচ্ছে (লগের জন্য ক্লিক করুন)",
   "cloud.phase.waitingGpu": "Waiting for GPU...",
   "cloud.phase.checkingCache": "Checking binary cache",
   "cloud.phase.sshReset": "Reconnecting SSH..."

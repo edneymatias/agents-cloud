@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "SSH-Sitzung belegt — für Logs klicken",
   "cloud.err.startTimeout": "Start-Zeitüberschreitung — für Logs klicken",
   "cloud.err.startFailed": "Start fehlgeschlagen — für Logs klicken",
+  "cloud.err.stopUnconfirmed": "Stoppen nicht bestätigt — automatischer Neuversuch (für Protokolle klicken)",
   "cloud.phase.waitingGpu": "Warte auf GPU...",
   "cloud.phase.checkingCache": "Prüfe Binär-Cache",
   "cloud.phase.sshReset": "SSH wird neu verbunden..."

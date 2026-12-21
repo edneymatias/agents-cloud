@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "Sesja SSH zajęta — kliknij po logi",
   "cloud.err.startTimeout": "Przekroczono czas uruchamiania — kliknij po logi",
   "cloud.err.startFailed": "Uruchamianie nie powiodło się — kliknij po logi",
+  "cloud.err.stopUnconfirmed": "Zatrzymanie niepotwierdzone — automatyczne ponawianie (kliknij, aby zobaczyć logi)",
   "cloud.phase.waitingGpu": "Oczekiwanie na GPU...",
   "cloud.phase.checkingCache": "Sprawdzanie pamięci podręcznej",
   "cloud.phase.sshReset": "Ponowne łączenie SSH..."

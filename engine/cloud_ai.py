@@ -88,39 +88,89 @@ def _allocate_with_wait(
         if should_cancel and should_cancel():
             raise _AllocationCancelled("Allocation cancelled before provisioning.")
         saw_capacity_block = False
-        for idx, cand in enumerate(targets):
-            if should_cancel and should_cancel():
-                raise _AllocationCancelled("Allocation cancelled before provisioning.")
-            cand_provider = str(cand["provider"])
-            cand_gpu = str(cand["gpu"])
-            cand_driver = driver_getter(cand_provider)
-            if round_idx > 0 or idx > 0:
-                on_target_switch(cand, round_idx, idx)
+        has_tiered_targets = any(
+            getattr(driver_getter(str(t["provider"])), "supports_cloud_tiers", False)
+            for t in targets
+        )
+        if has_tiered_targets:
+            secure_pool = list(targets)
+            community_pool = sorted(
+                targets,
+                key=lambda t: (
+                    0 if t.get("available", True) else 1,
+                    float(t["community_price"])
+                    if isinstance(t.get("community_price"), (int, float)) and float(t["community_price"]) > 0
+                    else (
+                        float(t["cost_rate"])
+                        if isinstance(t.get("cost_rate"), (int, float)) and float(t["cost_rate"]) > 0
+                        else 999999.0
+                    ),
+                ),
+            )
+            pools: list[tuple[tuple[str, ...] | None, list[dict[str, Any]]]] = [
+                (("SECURE",), secure_pool),
+                (("COMMUNITY",), community_pool),
+            ]
+        else:
+            pools = [(None, targets)]
 
-            avail = cand_driver.check_availability(cand_gpu)
-            if avail is False:
-                saw_capacity_block = True
-                continue
+        attempt_idx = 0
+        probed_this_round: set[str] = set()
+        for pool_tiers, pool_targets in pools:
+            for cand in pool_targets:
+                if should_cancel and should_cancel():
+                    raise _AllocationCancelled("Allocation cancelled before provisioning.")
+                cand_provider = str(cand["provider"])
+                cand_gpu = str(cand["gpu"])
+                cand_driver = driver_getter(cand_provider)
+                driver_tiered = bool(getattr(cand_driver, "supports_cloud_tiers", False))
+                eff_tiers = pool_tiers if driver_tiered else None
+                if pool_tiers is not None and not driver_tiered and pool_tiers != ("SECURE",):
+                    continue
+                if round_idx > 0 or attempt_idx > 0:
+                    on_target_switch(cand, round_idx, attempt_idx)
+                attempt_idx += 1
 
-            if should_cancel and should_cancel():
-                raise _AllocationCancelled("Allocation cancelled before provisioning.")
-
-            try:
-                session = cand_driver.provision(
-                    gpu=cand_gpu,
-                    recipe_id=rid,
-                    on_progress=on_progress,
-                    should_cancel=should_cancel,
-                )
-                return session, cand_driver, cand_provider, cand_gpu
-            except Exception as prov_exc:
-                last_prov_err = prov_exc
-                if getattr(prov_exc, "cancelled", False) and not getattr(prov_exc, "uncertain_session_id", None):
-                    raise _AllocationCancelled("Allocation cancelled during provisioning.") from prov_exc
-                if _is_capacity_error(prov_exc):
+                if eff_tiers is not None:
+                    reuse_cache = cand_provider in probed_this_round
+                    probed_this_round.add(cand_provider)
+                    avail = cand_driver.check_availability(
+                        cand_gpu, allowed_tiers=eff_tiers, use_cache=reuse_cache
+                    )
+                else:
+                    avail = cand_driver.check_availability(cand_gpu)
+                if avail is False:
                     saw_capacity_block = True
                     continue
-                raise
+
+                if should_cancel and should_cancel():
+                    raise _AllocationCancelled("Allocation cancelled before provisioning.")
+
+                try:
+                    if eff_tiers is not None:
+                        session = cand_driver.provision(
+                            gpu=cand_gpu,
+                            recipe_id=rid,
+                            on_progress=on_progress,
+                            should_cancel=should_cancel,
+                            allowed_tiers=eff_tiers,
+                        )
+                    else:
+                        session = cand_driver.provision(
+                            gpu=cand_gpu,
+                            recipe_id=rid,
+                            on_progress=on_progress,
+                            should_cancel=should_cancel,
+                        )
+                    return session, cand_driver, cand_provider, cand_gpu
+                except Exception as prov_exc:
+                    last_prov_err = prov_exc
+                    if getattr(prov_exc, "cancelled", False) and not getattr(prov_exc, "uncertain_session_id", None):
+                        raise _AllocationCancelled("Allocation cancelled during provisioning.") from prov_exc
+                    if _is_capacity_error(prov_exc):
+                        saw_capacity_block = True
+                        continue
+                    raise
 
         remaining = deadline - clock_fn()
         if not saw_capacity_block or remaining <= 0:
@@ -169,6 +219,8 @@ def _notify(
     sticky: bool = False,
     image: str | None = None,
 ) -> None:
+    if os.environ.get("OMARCHY_NO_NOTIFY") == "1":
+        return
     binary = "/usr/share/omarchy/bin/omarchy-notification-send"
     if not Path(binary).is_file():
         binary = "omarchy-notification-send"
@@ -383,12 +435,21 @@ def _reconcile_stale_pids(_status: dict[str, Any] | None = None) -> dict[str, An
             and not _pid_matches(m.get("stopper_pid"), m.get("stopper_pid_start"), "stopper", rid=rid)
         )
         dead_active = unit == "active" and _active_workers_dead(m, rid)
+        pending_stop_failed = (
+            unit == "failed"
+            and m.get("phase") == "stop_failed"
+            and bool(m.get("session_id"))
+            and m.get("runner_pid") is None
+            and m.get("stopper_pid") is None
+        )
         if dead_activating:
             candidates.append((rid, dict(m), "activating"))
         elif dead_deactivating:
             candidates.append((rid, dict(m), "deactivating"))
         elif dead_active:
             candidates.append((rid, dict(m), "active"))
+        elif pending_stop_failed:
+            candidates.append((rid, dict(m), "stop_failed"))
 
     for rid, observed, kind_dead in candidates:
         expected_unit = observed.get("unit")
@@ -458,6 +519,12 @@ def _reconcile_stale_pids(_status: dict[str, Any] | None = None) -> dict[str, An
                     kind_dead == "active"
                     and _active_workers_dead(cur, rid)
                 )
+                or (
+                    kind_dead == "stop_failed"
+                    and cur.get("unit") == "failed"
+                    and cur.get("phase") == "stop_failed"
+                    and bool(cur.get("session_id"))
+                )
             )
             if not (same_identity and still_dead):
                 if expected_sid and not stop_ok and pid and cur.get("session_id") != expected_sid:
@@ -493,7 +560,10 @@ def _reconcile_stale_pids(_status: dict[str, Any] | None = None) -> dict[str, An
                 updated["unit"] = "inactive"
                 updated["phase"] = "stopped"
                 updated["session_id"] = None
+                updated["cloud"] = None
                 updated["error"] = ""
+                if expected_sid and isinstance(rec.get("unconfirmed_sessions"), dict):
+                    rec["unconfirmed_sessions"].pop(str(expected_sid), None)
             else:
                 updated["unit"] = "failed"
                 updated["phase"] = "stop_failed"
@@ -763,6 +833,12 @@ def cmd_use(args: argparse.Namespace) -> int:
         return 1
 
     live_pricing = _load_live_pricing()
+    if not live_pricing.get(args.provider or ""):
+        # Hydrate live catalog once for providers that expose live pricing/stock (e.g. RunPod)
+        # so multi-GPU recipes rank confirmed in-stock GPUs ahead of unlisted/out-of-stock ones.
+        target_prov = str(args.provider or (catalog.targets_for(rid)[0]["provider"] if catalog.targets_for(rid) else "")).lower()
+        if target_prov:
+            live_pricing = _load_live_pricing({target_prov: (True, "")})
     targets = catalog.targets_for(rid, provider=args.provider, live_pricing_by_provider=live_pricing)
     if not targets:
         print(f"Error: Recipe '{rid}' has no target for provider '{args.provider}'", file=sys.stderr)
@@ -873,6 +949,9 @@ def cmd_use(args: argparse.Namespace) -> int:
             "ram_used_gib": measured.get("memory_gib", variant.get("peak_gpu_gib")),
         },
     }
+    video_cfg = recipe.get("video") if isinstance(recipe.get("video"), dict) else None
+    if kind == "video" and video_cfg and isinstance(video_cfg.get("max_seconds"), (int, float)):
+        base_entry["max_seconds"] = int(video_cfg["max_seconds"])
     try:
         status, reservation_id = _reserve_recipe(rid, {**base_entry, "cancel_requested": False})
     except _ReservationConflict as exc:
@@ -942,10 +1021,17 @@ def cmd_use(args: argparse.Namespace) -> int:
             should_cancel=_is_cancelled,
         )
         # Always persist the newly created provider session_id before checking cancellation.
+        session_cloud = str((session.meta or {}).get("cloud") or "").upper()
         session_patch: dict[str, Any] = {"session_id": session.session_id, "log_path": session.log_path}
+        if session_cloud:
+            session_patch["cloud"] = session_cloud
         actual_cost = (session.meta or {}).get("cost_rate")
         if isinstance(actual_cost, (int, float)) and float(actual_cost) > 0:
             session_patch["cost_rate"] = round(float(actual_cost), 2)
+        if provider_id == "runpod" and session_cloud == "COMMUNITY":
+            session_patch["phase_detail"] = (
+                f"Community Cloud fallback ({gpu}) — Secure Cloud out of stock; performance may be degraded"
+            )
         status = _update_model_entry(
             status,
             rid,
@@ -955,9 +1041,29 @@ def cmd_use(args: argparse.Namespace) -> int:
         if _is_cancelled():
             raise _SessionCancelled("Stop requested during allocation.")
 
+        if provider_id == "runpod" and session_cloud == "COMMUNITY":
+            _notify(
+                f"{base_entry['name']} — Community Cloud",
+                f"Secure Cloud had no GPUs in stock. Using Community Cloud ({gpu}); download or inference speed may be degraded.",
+                urgency="normal",
+                image=_provider_icon_path(provider_id),
+            )
+
         bootstrap_recipe = dict(recipe)
         bootstrap_recipe["_idle_stop_minutes"] = idle_mins
-        driver.bootstrap(session, runtime, bootstrap_recipe, api_key=remote_api_key, on_progress=on_progress)
+        try:
+            driver.bootstrap(
+                session,
+                runtime,
+                bootstrap_recipe,
+                api_key=remote_api_key,
+                on_progress=on_progress,
+                should_cancel=_is_cancelled,
+            )
+        except DriverError as exc:
+            if getattr(exc, "cancelled", False) or _is_cancelled():
+                raise _SessionCancelled("Stop requested during bootstrap.") from exc
+            raise
         if _is_cancelled():
             raise _SessionCancelled("Stop requested during bootstrap.")
 
@@ -1028,9 +1134,14 @@ def cmd_use(args: argparse.Namespace) -> int:
         else:
             click_cmd = ["omarchy-launch-tui", "--app-id=org.omarchy.agent", str(ENGINE_DIR / "launch_agent.sh"), rid]
             hint = "Click to open agent."
+        cloud_suffix = ""
+        if provider_id == "runpod" and session_cloud == "COMMUNITY":
+            cloud_suffix = " · Community Cloud (degraded speed possible)"
+        elif provider_id == "runpod" and session_cloud == "SECURE":
+            cloud_suffix = " · Secure Cloud"
         _notify(
             f"{base_entry['name']} ready",
-            f"Cloud GPU ({provider_id.upper()} {gpu}) active. {hint}",
+            f"Cloud GPU ({provider_id.upper()} {gpu}{cloud_suffix}) active. {hint}",
             urgency="normal",
             exec_cmd=click_cmd,
             sticky=True,
@@ -1054,6 +1165,7 @@ def cmd_use(args: argparse.Namespace) -> int:
                     "runner_pid_start": None,
                     "reservation_id": None,
                     "session_id": None,
+                    "cloud": None,
                     "since_ms": None,
                 },
                 expected_reservation=reservation_id,
@@ -1292,6 +1404,7 @@ def _stop_one(
                     "watchdog_pid_start": None,
                     "reservation_id": None,
                     "session_id": None,
+                    "cloud": None,
                     "since_ms": None,
                 },
                 expected_reservation=stop_token,
@@ -1608,6 +1721,7 @@ def cmd_watchdog(args: argparse.Namespace) -> int:
         on_warn=handle_warn,
         on_tick=on_watchdog_tick,
         hold_dir=hold_dir,
+        poll_interval_s=max(0.05, float(getattr(args, "poll_interval", 1.0))),
         local_api_key=local_api_key if remote_api_key else "",
         remote_api_key=remote_api_key,
     )
@@ -1697,6 +1811,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wd.add_argument("--listen-port", type=int, required=True)
     p_wd.add_argument("--target-port", type=int, required=True)
     p_wd.add_argument("--idle-stop-minutes", type=int, default=15)
+    p_wd.add_argument("--poll-interval", type=float, default=1.0, help=argparse.SUPPRESS)
     p_wd.add_argument("--remote-key-stdin", action="store_true")
     p_wd.set_defaults(func=cmd_watchdog)
 

@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "SSH-сесія зайнята — натисніть для логів",
   "cloud.err.startTimeout": "Тайм-аут запуску — натисніть для логів",
   "cloud.err.startFailed": "Помилка запуску — натисніть для логів",
+  "cloud.err.stopUnconfirmed": "Зупинку не підтверджено — автоматична повторна спроба (натисніть для журналів)",
   "cloud.phase.waitingGpu": "Очікування GPU...",
   "cloud.phase.checkingCache": "Перевірка кешу бінарників",
   "cloud.phase.sshReset": "Перепідключення SSH..."

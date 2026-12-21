@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "Phiên SSH đang bận — nhấp để xem nhật ký",
   "cloud.err.startTimeout": "Hết thời gian khởi động — nhấp để xem nhật ký",
   "cloud.err.startFailed": "Khởi động thất bại — nhấp để xem nhật ký",
+  "cloud.err.stopUnconfirmed": "Chưa xác nhận dừng — đang tự động thử lại (nhấp để xem nhật ký)",
   "cloud.phase.waitingGpu": "Đang chờ GPU...",
   "cloud.phase.checkingCache": "Đang kiểm tra bộ nhớ đệm",
   "cloud.phase.sshReset": "Đang kết nối lại SSH..."

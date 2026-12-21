@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "SSH 工作階段忙碌 — 點擊查看日誌",
   "cloud.err.startTimeout": "啟動逾時 — 點擊查看日誌",
   "cloud.err.startFailed": "啟動失敗 — 點擊查看日誌",
+  "cloud.err.stopUnconfirmed": "未確認停止 — 正在自動重試（點擊檢視日誌）",
   "cloud.phase.waitingGpu": "正在等待 GPU...",
   "cloud.phase.checkingCache": "正在檢查二進位快取",
   "cloud.phase.sshReset": "正在重連 SSH..."

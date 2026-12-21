@@ -1,54 +1,101 @@
-"""Regression tests for confirmed remote stop and PID reuse protection."""
+"""Zero-mock integration tests for confirmed stops, PID safety, reconciler, and full watchdog lifecycle."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import signal
 import subprocess
+import sys
 import tempfile
+import time
+import urllib.request
 import unittest
 from pathlib import Path
-from unittest import mock
 
 from engine import cloud_ai
 from engine.providers.base import DriverError
 from engine.providers.colab import ColabDriver
-from engine.state import save_cloud_status
+from engine.providers.runpod import RunPodDriver
+from engine.state import ensure_api_key, load_cloud_usage, save_cloud_status, save_cloud_usage
+from engine.tests.helpers import (
+    LocalRunPodServer,
+    LocalSSHD,
+    ScopedEnv,
+    free_port,
+    wait_until,
+    write_executable,
+    xdg_env,
+)
 
 
 class TestStopAndPidSafety(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self._env = mock.patch.dict(
-            os.environ,
-            {
-                "XDG_STATE_HOME": self._tmp.name,
-                "XDG_CONFIG_HOME": self._tmp.name,
-            },
-            clear=False,
-        )
-        self._env.start()
+        self._root = Path(self._tmp.name)
+        self._env = ScopedEnv(xdg_env(self._root))
+        self._env.__enter__()
+        self._spawned: list[subprocess.Popen] = []
 
     def tearDown(self) -> None:
-        self._env.stop()
+        for proc in self._spawned:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    except OSError:
+                        pass
+        self._env.__exit__(None, None, None)
         self._tmp.cleanup()
 
+    def _spawn(self, argv: list[str], **kwargs) -> subprocess.Popen:
+        proc = subprocess.Popen(argv, **kwargs)
+        self._spawned.append(proc)
+        return proc
+
+    def _spawn_sleeper(self, extra_args: list[str]) -> tuple[subprocess.Popen, int]:
+        proc = self._spawn(
+            [sys.executable, "-c", "import time; time.sleep(60)", *extra_args],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        start = cloud_ai._proc_starttime(proc.pid)
+        self.assertIsNotNone(start)
+        return proc, int(start)
+
+    def _spawn_exited(self) -> tuple[int, int]:
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        start = cloud_ai._proc_starttime(proc.pid) or 1
+        proc.wait(timeout=5)
+        return proc.pid, int(start)
+
     def test_colab_stop_raises_on_nonzero_exit(self) -> None:
-        drv = ColabDriver()
-        failed = subprocess.CompletedProcess(["colab", "stop"], 1, stdout="", stderr="network timeout")
-        with mock.patch.object(drv, "is_available", return_value=(True, "")):
-            with mock.patch.object(drv, "_run", return_value=failed):
-                with self.assertRaises(DriverError):
-                    drv.stop("sess-123")
+        stub = write_executable(
+            self._root / "colab_stop_fail",
+            "#!/usr/bin/env bash\necho 'network timeout' >&2\nexit 1\n",
+        )
+        drv = ColabDriver(cli_bin=str(stub))
+        with self.assertRaises(DriverError):
+            drv.stop("sess-123")
 
     def test_colab_stop_succeeds_when_session_already_gone(self) -> None:
-        drv = ColabDriver()
-        gone = subprocess.CompletedProcess(["colab", "stop"], 1, stdout="", stderr="Session not found (404)")
-        with mock.patch.object(drv, "is_available", return_value=(True, "")):
-            with mock.patch.object(drv, "_run", return_value=gone):
-                drv.stop("sess-gone")
+        stub = write_executable(
+            self._root / "colab_stop_gone",
+            "#!/usr/bin/env bash\necho 'Session not found (404)' >&2\nexit 1\n",
+        )
+        drv = ColabDriver(cli_bin=str(stub))
+        drv.stop("sess-gone")
 
     def test_stop_one_preserves_session_id_when_remote_stop_fails(self) -> None:
+        stub = write_executable(
+            self._root / "colab_503",
+            "#!/usr/bin/env bash\necho '503 service unavailable' >&2\nexit 1\n",
+        )
         status = {
             "schema": 1,
             "models": {
@@ -66,9 +113,7 @@ class TestStopAndPidSafety(unittest.TestCase):
         }
         save_cloud_status(status, sync_bridge=False)
 
-        fake_drv = mock.Mock()
-        fake_drv.stop.side_effect = DriverError("503 service unavailable")
-        with mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv):
+        with ScopedEnv({"OMARCHY_COLAB_BIN": str(stub)}):
             ok, err = cloud_ai._stop_one("inkling-2-mini-colab", status)
 
         self.assertFalse(ok)
@@ -79,6 +124,10 @@ class TestStopAndPidSafety(unittest.TestCase):
         self.assertEqual(saved["phase"], "stop_failed")
 
     def test_cmd_remove_refuses_to_drop_entry_when_stop_unconfirmed(self) -> None:
+        stub = write_executable(
+            self._root / "colab_offline",
+            "#!/usr/bin/env bash\necho 'offline' >&2\nexit 1\n",
+        )
         status = {
             "schema": 1,
             "models": {
@@ -95,51 +144,74 @@ class TestStopAndPidSafety(unittest.TestCase):
         }
         save_cloud_status(status, sync_bridge=False)
 
-        fake_drv = mock.Mock()
-        fake_drv.stop.side_effect = DriverError("offline")
-        with mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv):
-            with mock.patch.object(cloud_ai, "_refresh_list", return_value=[]):
-                rc = cloud_ai.cmd_remove(argparse.Namespace(recipe="inkling-2-mini-colab"))
+        with ScopedEnv({"OMARCHY_COLAB_BIN": str(stub)}):
+            rc = cloud_ai.cmd_remove(argparse.Namespace(recipe="inkling-2-mini-colab"))
 
         self.assertEqual(rc, 1)
         saved = cloud_ai.load_cloud_status()["models"]
         self.assertIn("inkling-2-mini-colab", saved)
         self.assertEqual(saved["inkling-2-mini-colab"]["session_id"], "sess-still-running")
 
-    def test_terminate_worker_refuses_reused_pid_with_wrong_identity(self) -> None:
-        entry = {
-            "runner_pid": 99999,
-            "runner_pid_start": 12345,
-        }
-        with mock.patch.object(cloud_ai, "_pid_alive", return_value=True):
-            with mock.patch.object(cloud_ai, "_proc_starttime", return_value=67890):
-                with mock.patch("os.kill") as m_kill:
-                    cloud_ai._terminate_worker(entry, "runner_pid", "runner")
-                    m_kill.assert_not_called()
+    def test_terminate_worker_enforces_real_proc_identity_and_signals_matching_worker(self) -> None:
+        # 1. Real unrelated sleeper: wrong starttime MUST NOT be signaled.
+        unrelated, real_start = self._spawn_sleeper(["user@unrelated-host"])
+        cloud_ai._terminate_worker(
+            {"runner_pid": unrelated.pid, "runner_pid_start": real_start + 999},
+            "runner_pid",
+            "runner",
+        )
+        time.sleep(0.05)
+        self.assertIsNone(unrelated.poll())
 
-        # Legacy records without start ticks must NEVER be signaled even if cmdline looks like ssh/cloud_ai.py.
-        entry_legacy_ssh = {"tunnel_pid": 99999, "session_id": "sess-1", "internal_port": 41234}
-        with mock.patch.object(cloud_ai, "_pid_alive", return_value=True):
-            with mock.patch.object(cloud_ai, "_proc_cmdline", return_value=["ssh", "user@unrelated-host"]):
-                with mock.patch("os.kill") as m_kill:
-                    cloud_ai._terminate_worker(entry_legacy_ssh, "tunnel_pid", "tunnel", rid="inkling-2-mini-colab")
-                    m_kill.assert_not_called()
+        # 2. Legacy record without start ticks MUST NOT be signaled.
+        cloud_ai._terminate_worker(
+            {"tunnel_pid": unrelated.pid, "session_id": "sess-1", "internal_port": 41234},
+            "tunnel_pid",
+            "tunnel",
+            rid="inkling-2-mini-colab",
+        )
+        time.sleep(0.05)
+        self.assertIsNone(unrelated.poll())
 
-        # Even with matching start ticks, an unrelated SSH process without our tunnel fingerprint must not be signaled.
-        entry_unrelated_ssh = {
-            "tunnel_pid": 99999,
-            "tunnel_pid_start": 12345,
-            "session_id": "sess-1",
-            "internal_port": 41234,
-        }
-        with mock.patch.object(cloud_ai, "_pid_alive", return_value=True):
-            with mock.patch.object(cloud_ai, "_proc_starttime", return_value=12345):
-                with mock.patch.object(cloud_ai, "_proc_cmdline", return_value=["ssh", "user@unrelated-host"]):
-                    with mock.patch("os.kill") as m_kill:
-                        cloud_ai._terminate_worker(entry_unrelated_ssh, "tunnel_pid", "tunnel", rid="inkling-2-mini-colab")
-                        m_kill.assert_not_called()
+        # 3. Matching starttime, but cmdline lacks our tunnel fingerprint -> MUST NOT be signaled.
+        cloud_ai._terminate_worker(
+            {
+                "tunnel_pid": unrelated.pid,
+                "tunnel_pid_start": real_start,
+                "session_id": "sess-1",
+                "internal_port": 41234,
+            },
+            "tunnel_pid",
+            "tunnel",
+            rid="inkling-2-mini-colab",
+        )
+        time.sleep(0.05)
+        self.assertIsNone(unrelated.poll())
+
+        # 4. Real process WITH matching starttime AND tunnel fingerprint -> MUST receive real SIGTERM and exit!
+        matching, match_start = self._spawn_sleeper(["-L", "127.0.0.1:41234:127.0.0.1:8888", "sess-1"])
+        cloud_ai._terminate_worker(
+            {
+                "tunnel_pid": matching.pid,
+                "tunnel_pid_start": match_start,
+                "session_id": "sess-1",
+                "internal_port": 41234,
+            },
+            "tunnel_pid",
+            "tunnel",
+            rid="inkling-2-mini-colab",
+        )
+        self.assertTrue(wait_until(lambda: matching.poll() is not None, timeout_s=3.0))
 
     def test_cmd_use_blocks_replacing_unconfirmed_session_id(self) -> None:
+        new_called = self._root / "new_called"
+        stub = write_executable(
+            self._root / "colab_stop_unreachable",
+            f"#!/usr/bin/env bash\n"
+            f'if [ "$1" = "new" ]; then touch "{new_called}"; exit 0; fi\n'
+            f"echo 'still unreachable' >&2\n"
+            f"exit 1\n",
+        )
         status = {
             "schema": 1,
             "models": {
@@ -157,45 +229,40 @@ class TestStopAndPidSafety(unittest.TestCase):
         }
         save_cloud_status(status, sync_bridge=False)
 
-        fake_drv = mock.Mock()
-        fake_drv.stop.side_effect = DriverError("still unreachable")
-        with mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv):
-            with mock.patch.object(cloud_ai, "_notify"):
-                with mock.patch.object(cloud_ai, "_allocate_with_wait") as m_alloc:
-                    rc = cloud_ai.cmd_use(
-                        argparse.Namespace(
-                            recipe="inkling-2-mini-colab",
-                            kind=None,
-                            provider="colab",
-                            detach=False,
-                            idle_stop_minutes=15,
-                        )
-                    )
+        with ScopedEnv({"OMARCHY_COLAB_BIN": str(stub)}):
+            rc = cloud_ai.cmd_use(
+                argparse.Namespace(
+                    recipe="inkling-2-mini-colab",
+                    kind=None,
+                    provider="colab",
+                    detach=False,
+                    idle_stop_minutes=15,
+                )
+            )
 
         self.assertEqual(rc, 1)
-        m_alloc.assert_not_called()
+        self.assertFalse(new_called.exists())
         saved = cloud_ai.load_cloud_status()["models"]["inkling-2-mini-colab"]
         self.assertEqual(saved["session_id"], "sess-unconfirmed-77")
         self.assertEqual(saved["phase"], "stop_failed")
 
     def test_reserve_recipe_blocks_concurrent_start_and_stale_updates(self) -> None:
+        runner, runner_start = self._spawn_sleeper(["cloud_ai.py", "use", "inkling-2-mini-colab"])
         base = {
             "recipe": "inkling-2-mini-colab",
             "name": "Inkling 2 Mini",
             "provider": "colab",
             "unit": "activating",
-            "runner_pid": 4242,
-            "runner_pid_start": 7777,
+            "runner_pid": runner.pid,
+            "runner_pid_start": runner_start,
         }
         status, res1 = cloud_ai._reserve_recipe("inkling-2-mini-colab", base)
         self.assertEqual(status["models"]["inkling-2-mini-colab"]["reservation_id"], res1)
 
-        # A concurrent start while the first runner is alive must be rejected under status.lock.
-        with mock.patch.object(cloud_ai, "_pid_matches", return_value=True):
-            with self.assertRaises(cloud_ai._ReservationConflict):
-                cloud_ai._reserve_recipe("inkling-2-mini-colab", dict(base, runner_pid=4243))
+        # Real /proc check sees live matching runner_pid -> rejects concurrent start under status.lock.
+        with self.assertRaises(cloud_ai._ReservationConflict):
+            cloud_ai._reserve_recipe("inkling-2-mini-colab", dict(base, runner_pid=os.getpid()))
 
-        # Stale updates using an old reservation_id must fail without overwriting the current record.
         with self.assertRaises(cloud_ai._ReservationLostError):
             cloud_ai._update_model_entry(
                 status,
@@ -208,6 +275,7 @@ class TestStopAndPidSafety(unittest.TestCase):
         self.assertIsNone(saved.get("session_id"))
 
     def test_stop_during_inflight_allocation_keeps_cancellation_pending_without_sigterm(self) -> None:
+        runner, runner_start = self._spawn_sleeper(["cloud_ai.py", "use", "inkling-2-mini-colab"])
         status = {
             "schema": 1,
             "models": {
@@ -217,8 +285,8 @@ class TestStopAndPidSafety(unittest.TestCase):
                     "provider": "colab",
                     "unit": "activating",
                     "phase": "allocating",
-                    "runner_pid": 55555,
-                    "runner_pid_start": 99999,
+                    "runner_pid": runner.pid,
+                    "runner_pid_start": runner_start,
                     "reservation_id": "res-in-flight",
                     "session_id": None,
                 }
@@ -228,66 +296,67 @@ class TestStopAndPidSafety(unittest.TestCase):
         }
         save_cloud_status(status, sync_bridge=False)
 
-        with mock.patch.object(cloud_ai, "_pid_matches", return_value=True):
-            with mock.patch("os.kill") as m_kill:
-                ok, msg = cloud_ai._stop_one("inkling-2-mini-colab", status, cancel_wait_s=0.0)
+        ok, msg = cloud_ai._stop_one("inkling-2-mini-colab", status, cancel_wait_s=0.0)
+        time.sleep(0.05)
 
         self.assertFalse(ok)
         self.assertIn("pending", msg.lower())
-        m_kill.assert_not_called()
+        self.assertIsNone(runner.poll(), "In-flight runner must NOT receive SIGTERM during cooperative cancel")
         saved = cloud_ai.load_cloud_status()["models"]["inkling-2-mini-colab"]
         self.assertEqual(saved["unit"], "deactivating")
         self.assertEqual(saved["phase"], "cancelling")
         self.assertTrue(saved["cancel_requested"])
         self.assertEqual(saved["reservation_id"], "res-in-flight")
-        self.assertEqual(saved["runner_pid"], 55555)
+        self.assertEqual(saved["runner_pid"], runner.pid)
 
     def test_cmd_use_records_and_stops_session_when_cancelled_mid_provision(self) -> None:
-        from engine.providers.base import SessionHandle
-
-        fake_drv = mock.Mock()
-        fake_drv.stop.side_effect = DriverError("transient stop error")
-
-        def fake_allocate(*_args, **_kwargs):
-            # Simulate Stop arriving while provision() is in flight on the provider.
-            def _mark_cancel(rec):
-                rec["models"]["inkling-2-mini-colab"]["cancel_requested"] = True
-                rec["models"]["inkling-2-mini-colab"]["unit"] = "deactivating"
-
-            cloud_ai.mutate_cloud_status(_mark_cancel, sync_bridge=False)
-            sess = SessionHandle(
-                provider="colab",
-                session_id="sess-created-during-cancel",
-                gpu="A100",
-                recipe_id="inkling-2-mini-colab",
-                remote_port=8888,
-                local_port=18110,
-                log_path="/tmp/test.log",
+        stop_log = self._root / "mid_cancel_stop.log"
+        # Real executable `colab` stub: during `colab new`, flips cancel_requested=True in status.json
+        # (just like a concurrent `stop` command), then succeeds; on `colab stop`, logs session and fails!
+        stub = write_executable(
+            self._root / "colab_mid_cancel",
+            f"#!/usr/bin/env bash\n"
+            f'if [ "$1" = "new" ]; then\n'
+            f'  "{sys.executable}" -c \'\n'
+            f"from engine import cloud_ai\n"
+            f"def _mark(rec):\n"
+            f"    rec[\"models\"][\"inkling-2-mini-colab\"][\"cancel_requested\"] = True\n"
+            f"    rec[\"models\"][\"inkling-2-mini-colab\"][\"unit\"] = \"deactivating\"\n"
+            f"cloud_ai.mutate_cloud_status(_mark, sync_bridge=False)\n"
+            f"'\n"
+            f'  echo "[colab] Session READY."\n'
+            f"  exit 0\n"
+            f"fi\n"
+            f'if [ "$1" = "stop" ]; then\n'
+            f'  echo "$*" >> "{stop_log}"\n'
+            f'  echo "transient stop error" >&2\n'
+            f"  exit 1\n"
+            f"fi\n"
+            f"exit 0\n",
+        )
+        with ScopedEnv({"OMARCHY_COLAB_BIN": str(stub)}):
+            rc = cloud_ai.cmd_use(
+                argparse.Namespace(
+                    recipe="inkling-2-mini-colab",
+                    kind=None,
+                    provider="colab",
+                    detach=False,
+                    idle_stop_minutes=15,
+                    wait_for_gpu=10,
+                )
             )
-            return sess, fake_drv, "colab", "A100"
-
-        with mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv):
-            with mock.patch.object(cloud_ai, "_allocate_with_wait", side_effect=fake_allocate):
-                with mock.patch.object(cloud_ai, "_notify"):
-                    rc = cloud_ai.cmd_use(
-                        argparse.Namespace(
-                            recipe="inkling-2-mini-colab",
-                            kind=None,
-                            provider="colab",
-                            detach=False,
-                            idle_stop_minutes=15,
-                        )
-                    )
 
         self.assertEqual(rc, 1)
-        fake_drv.stop.assert_called_once_with("sess-created-during-cancel")
+        self.assertTrue(stop_log.is_file())
         saved = cloud_ai.load_cloud_status()["models"]["inkling-2-mini-colab"]
-        self.assertEqual(saved["session_id"], "sess-created-during-cancel")
+        self.assertTrue(str(saved["session_id"]).startswith("omarchy-inkling-2-mini-colab-"))
+        self.assertIn(saved["session_id"], stop_log.read_text(encoding="utf-8"))
         self.assertEqual(saved["unit"], "failed")
         self.assertEqual(saved["phase"], "stop_failed")
         self.assertFalse(saved["cancel_requested"])
 
     def test_reconcile_marks_stop_failed_if_cancelled_runner_dies_before_confirming(self) -> None:
+        dead_pid, dead_start = self._spawn_exited()
         status = {
             "schema": 1,
             "models": {
@@ -298,8 +367,8 @@ class TestStopAndPidSafety(unittest.TestCase):
                     "unit": "deactivating",
                     "phase": "cancelling",
                     "cancel_requested": True,
-                    "runner_pid": 999999,
-                    "runner_pid_start": 12345,
+                    "runner_pid": dead_pid,
+                    "runner_pid_start": dead_start,
                     "session_id": None,
                 }
             },
@@ -307,25 +376,27 @@ class TestStopAndPidSafety(unittest.TestCase):
             "last": None,
         }
         save_cloud_status(status, sync_bridge=False)
-        with mock.patch.object(cloud_ai, "_pid_matches", return_value=False):
-            updated = cloud_ai._reconcile_stale_pids()
 
+        updated = cloud_ai._reconcile_stale_pids()
         entry = updated["models"]["inkling-2-mini-colab"]
         self.assertEqual(entry["unit"], "failed")
         self.assertEqual(entry["phase"], "stop_failed")
 
     def test_reconcile_merges_without_erasing_concurrent_reservation_or_changed_entry(self) -> None:
+        dead_pid, dead_start = self._spawn_exited()
+        live_runner, live_start = self._spawn_sleeper(["cloud_ai.py", "use", "inkling-2-mini-runpod"])
+
         initial = {
             "schema": 1,
             "models": {
-                "ace-step-1.5-turbo-colab": {
-                    "recipe": "ace-step-1.5-turbo-colab",
+                "ace-step-1.5-turbo-runpod": {
+                    "recipe": "ace-step-1.5-turbo-runpod",
                     "name": "ACE-Step",
-                    "provider": "colab",
+                    "provider": "runpod",
                     "unit": "active",
-                    "watchdog_pid": 888888,
-                    "watchdog_pid_start": 1001,
-                    "session_id": "sess-dead-ace",
+                    "watchdog_pid": dead_pid,
+                    "watchdog_pid_start": dead_start,
+                    "session_id": "pod-dead-ace",
                     "reservation_id": "res-ace-old",
                 }
             },
@@ -334,48 +405,49 @@ class TestStopAndPidSafety(unittest.TestCase):
         }
         save_cloud_status(initial, sync_bridge=False)
 
-        fake_drv = mock.Mock()
+        def handler(method, path, _query, _headers, _body):
+            if method == "DELETE" and path == "/v2/pods/pod-dead-ace":
+                # Concurrently reserve an unrelated recipe while DELETE is in flight!
+                cloud_ai._reserve_recipe(
+                    "inkling-2-mini-runpod",
+                    {
+                        "recipe": "inkling-2-mini-runpod",
+                        "name": "Inkling 2 Mini",
+                        "provider": "runpod",
+                        "unit": "activating",
+                        "runner_pid": live_runner.pid,
+                        "runner_pid_start": live_start,
+                        "session_id": "pod-live-inkling",
+                    },
+                )
+                return 200, {}
+            return 404, {}
 
-        def stop_side_effect(sid: str) -> None:
-            # While provider cleanup runs for ACE-Step, a concurrent start reserves Inkling!
-            cloud_ai._reserve_recipe(
-                "inkling-2-mini-colab",
-                {
-                    "recipe": "inkling-2-mini-colab",
-                    "name": "Inkling 2 Mini",
-                    "provider": "colab",
-                    "unit": "activating",
-                    "runner_pid": 424242,
-                    "runner_pid_start": 2002,
-                    "session_id": "sess-live-inkling",
-                },
-            )
+        with LocalRunPodServer(handler) as srv:
+            with ScopedEnv({"OMARCHY_RUNPOD_API_BASE": srv.base_url, "RUNPOD_API_KEY": "rpa_test"}):
+                final = cloud_ai._reconcile_stale_pids()
 
-        fake_drv.stop.side_effect = stop_side_effect
-        with mock.patch.object(cloud_ai, "_pid_matches", return_value=False):
-            with mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv):
-                with mock.patch.object(cloud_ai, "_notify"):
-                    final = cloud_ai._reconcile_stale_pids()
-
-        self.assertEqual(final["models"]["ace-step-1.5-turbo-colab"]["unit"], "inactive")
-        self.assertIsNone(final["models"]["ace-step-1.5-turbo-colab"]["session_id"])
-        # Concurrent reservation on unrelated recipe MUST be preserved!
-        self.assertIn("inkling-2-mini-colab", final["models"])
-        self.assertEqual(final["models"]["inkling-2-mini-colab"]["session_id"], "sess-live-inkling")
-        self.assertEqual(final["models"]["inkling-2-mini-colab"]["unit"], "activating")
+        self.assertEqual(final["models"]["ace-step-1.5-turbo-runpod"]["unit"], "inactive")
+        self.assertIsNone(final["models"]["ace-step-1.5-turbo-runpod"]["session_id"])
+        self.assertIn("inkling-2-mini-runpod", final["models"])
+        self.assertEqual(final["models"]["inkling-2-mini-runpod"]["session_id"], "pod-live-inkling")
+        self.assertEqual(final["models"]["inkling-2-mini-runpod"]["unit"], "activating")
 
     def test_reconcile_skips_commit_when_same_recipe_mutated_during_cleanup(self) -> None:
+        dead_pid, dead_start = self._spawn_exited()
+        live_runner, live_start = self._spawn_sleeper(["cloud_ai.py", "use", "inkling-2-mini-runpod"])
+
         initial = {
             "schema": 1,
             "models": {
-                "inkling-2-mini-colab": {
-                    "recipe": "inkling-2-mini-colab",
+                "inkling-2-mini-runpod": {
+                    "recipe": "inkling-2-mini-runpod",
                     "name": "Inkling 2 Mini",
-                    "provider": "colab",
+                    "provider": "runpod",
                     "unit": "active",
-                    "watchdog_pid": 888888,
-                    "watchdog_pid_start": 1001,
-                    "session_id": "sess-old",
+                    "watchdog_pid": dead_pid,
+                    "watchdog_pid_start": dead_start,
+                    "session_id": "pod-old",
                     "reservation_id": "res-old",
                 }
             },
@@ -384,35 +456,39 @@ class TestStopAndPidSafety(unittest.TestCase):
         }
         save_cloud_status(initial, sync_bridge=False)
 
-        fake_drv = mock.Mock()
+        def handler(method, path, _query, _headers, _body):
+            if method == "DELETE" and path == "/v2/pods/pod-old":
+                def _replace(rec):
+                    rec["models"]["inkling-2-mini-runpod"].update(
+                        {
+                            "unit": "activating",
+                            "reservation_id": "res-brand-new",
+                            "session_id": "pod-brand-new",
+                            "runner_pid": live_runner.pid,
+                            "runner_pid_start": live_start,
+                        }
+                    )
 
-        def stop_side_effect(_sid: str) -> None:
-            # While provider cleanup runs, the same recipe gets a brand-new reservation + session.
-            def _replace(rec):
-                rec["models"]["inkling-2-mini-colab"].update(
-                    {
-                        "unit": "activating",
-                        "reservation_id": "res-brand-new",
-                        "session_id": "sess-brand-new",
-                        "runner_pid": 77777,
-                        "runner_pid_start": 55555,
-                    }
-                )
+                cloud_ai.mutate_cloud_status(_replace, sync_bridge=False)
+                return 200, {}
+            return 404, {}
 
-            cloud_ai.mutate_cloud_status(_replace, sync_bridge=False)
+        with LocalRunPodServer(handler) as srv:
+            with ScopedEnv({"OMARCHY_RUNPOD_API_BASE": srv.base_url, "RUNPOD_API_KEY": "rpa_test"}):
+                final = cloud_ai._reconcile_stale_pids()
 
-        fake_drv.stop.side_effect = stop_side_effect
-        with mock.patch.object(cloud_ai, "_pid_matches", return_value=False):
-            with mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv):
-                with mock.patch.object(cloud_ai, "_notify"):
-                    final = cloud_ai._reconcile_stale_pids()
-
-        entry = final["models"]["inkling-2-mini-colab"]
+        entry = final["models"]["inkling-2-mini-runpod"]
         self.assertEqual(entry["reservation_id"], "res-brand-new")
-        self.assertEqual(entry["session_id"], "sess-brand-new")
+        self.assertEqual(entry["session_id"], "pod-brand-new")
         self.assertEqual(entry["unit"], "activating")
 
     def test_reconcile_recovers_stuck_deactivating_when_stopper_died(self) -> None:
+        dead_pid, dead_start = self._spawn_exited()
+        stop_log = self._root / "stuck_stop.log"
+        stub = write_executable(
+            self._root / "colab_ok_stop",
+            f'#!/usr/bin/env bash\necho "$*" >> "{stop_log}"\nexit 0\n',
+        )
         initial = {
             "schema": 1,
             "models": {
@@ -422,8 +498,8 @@ class TestStopAndPidSafety(unittest.TestCase):
                     "provider": "colab",
                     "unit": "deactivating",
                     "runner_pid": None,
-                    "stopper_pid": 777777,
-                    "stopper_pid_start": 4444,
+                    "stopper_pid": dead_pid,
+                    "stopper_pid_start": dead_start,
                     "session_id": "sess-stuck-stop",
                     "reservation_id": "stop-tok-1",
                 }
@@ -433,19 +509,21 @@ class TestStopAndPidSafety(unittest.TestCase):
         }
         save_cloud_status(initial, sync_bridge=False)
 
-        fake_drv = mock.Mock()
-        with mock.patch.object(cloud_ai, "_pid_matches", return_value=False):
-            with mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv):
-                with mock.patch.object(cloud_ai, "_notify"):
-                    final = cloud_ai._reconcile_stale_pids()
+        with ScopedEnv({"OMARCHY_COLAB_BIN": str(stub)}):
+            final = cloud_ai._reconcile_stale_pids()
 
-        fake_drv.stop.assert_called_once_with("sess-stuck-stop")
+        self.assertIn("sess-stuck-stop", stop_log.read_text(encoding="utf-8"))
         entry = final["models"]["inkling-2-mini-colab"]
         self.assertEqual(entry["unit"], "inactive")
         self.assertIsNone(entry["session_id"])
         self.assertIsNone(entry["stopper_pid"])
 
     def test_reconcile_stale_pids_preserves_session_id_on_stop_failure(self) -> None:
+        dead_pid, dead_start = self._spawn_exited()
+        stub = write_executable(
+            self._root / "colab_auth_expired",
+            "#!/usr/bin/env bash\necho 'auth expired' >&2\nexit 1\n",
+        )
         status = {
             "schema": 1,
             "models": {
@@ -455,76 +533,228 @@ class TestStopAndPidSafety(unittest.TestCase):
                     "provider": "colab",
                     "session_id": "sess-orphan-9",
                     "unit": "active",
-                    "watchdog_pid": 999999,
-                    "watchdog_pid_start": 111,
+                    "watchdog_pid": dead_pid,
+                    "watchdog_pid_start": dead_start,
                 }
             },
             "providers": {},
             "last": "inkling-2-mini-colab",
         }
         save_cloud_status(status, sync_bridge=False)
-        fake_drv = mock.Mock()
-        fake_drv.stop.side_effect = DriverError("auth expired")
-        with mock.patch.object(cloud_ai, "_pid_matches", return_value=False):
-            with mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv):
-                updated = cloud_ai._reconcile_stale_pids()
+
+        with ScopedEnv({"OMARCHY_COLAB_BIN": str(stub)}):
+            updated = cloud_ai._reconcile_stale_pids()
 
         entry = updated["models"]["inkling-2-mini-colab"]
         self.assertEqual(entry["session_id"], "sess-orphan-9")
         self.assertEqual(entry["unit"], "failed")
         self.assertEqual(entry["phase"], "stop_failed")
 
-    def test_reconcile_cleans_up_when_tunnel_dies_while_watchdog_survives(self) -> None:
-        status = {
-            "schema": 1,
-            "models": {
-                "ace-step-1.5-turbo-runpod": {
-                    "recipe": "ace-step-1.5-turbo-runpod",
-                    "name": "ACE-Step 1.5 Turbo",
-                    "provider": "runpod",
-                    "session_id": "pod-died-1",
-                    "unit": "active",
-                    "phase": "ready",
-                    "watchdog_pid": 88888,
-                    "watchdog_pid_start": 555,
-                    "tunnel_pid": 77777,
-                    "tunnel_pid_start": 444,
-                    "internal_port": 33849,
-                }
+    def test_reconcile_retries_stop_failed_and_cleans_up_once_provider_recovers(self) -> None:
+        stop_calls = self._root / "reconcile_stop_calls.log"
+        stub = write_executable(
+            self._root / "colab_recover_stop",
+            "#!/usr/bin/env bash\n"
+            'if [ "$1" = "stop" ]; then\n'
+            f'  echo "$*" >> "{stop_calls}"\n'
+            '  echo "[colab] Session terminated."\n'
+            "  exit 0\n"
+            "fi\n"
+            "exit 0\n",
+        )
+        save_cloud_status(
+            {
+                "schema": 1,
+                "models": {
+                    "z-image-turbo-colab": {
+                        "recipe": "z-image-turbo-colab",
+                        "name": "Z-Image Turbo",
+                        "provider": "colab",
+                        "session_id": "omarchy-z-image-turbo-colab-99",
+                        "unit": "failed",
+                        "phase": "stop_failed",
+                        "error": "Stop unconfirmed: Aborted.",
+                        "runner_pid": None,
+                        "stopper_pid": None,
+                    }
+                },
+                "unconfirmed_sessions": {
+                    "omarchy-z-image-turbo-colab-99": {
+                        "session_id": "omarchy-z-image-turbo-colab-99",
+                        "provider": "colab",
+                        "recipe": "z-image-turbo-colab",
+                        "error": "Aborted.",
+                    }
+                },
+                "providers": {},
+                "last": "z-image-turbo-colab",
             },
-            "providers": {},
-            "last": "ace-step-1.5-turbo-runpod",
-        }
-        save_cloud_status(status, sync_bridge=False)
-        fake_drv = mock.Mock()
-        killed: list[tuple[str, str]] = []
+            sync_bridge=False,
+        )
+        with ScopedEnv({"OMARCHY_COLAB_BIN": str(stub)}):
+            updated = cloud_ai._reconcile_stale_pids()
 
-        def fake_pid_matches(pid, start, role=None, **_kw):
-            # Watchdog is still alive, but the SSH tunnel died remotely.
-            if role == "watchdog" and pid == 88888 and start == 555:
-                return True
-            return False
-
-        def fake_terminate(entry, pid_key, role, rid=None):
-            killed.append((pid_key, role))
-
-        with mock.patch.object(cloud_ai, "_pid_matches", side_effect=fake_pid_matches):
-            with mock.patch.object(cloud_ai, "_terminate_worker", side_effect=fake_terminate):
-                with mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv):
-                    updated = cloud_ai._reconcile_stale_pids()
-
-        fake_drv.stop.assert_called_once_with("pod-died-1")
-        self.assertIn(("watchdog_pid", "watchdog"), killed)
-        entry = updated["models"]["ace-step-1.5-turbo-runpod"]
+        self.assertTrue(stop_calls.is_file())
+        self.assertIn("omarchy-z-image-turbo-colab-99", stop_calls.read_text(encoding="utf-8"))
+        entry = updated["models"]["z-image-turbo-colab"]
         self.assertEqual(entry["unit"], "inactive")
         self.assertEqual(entry["phase"], "stopped")
         self.assertIsNone(entry["session_id"])
-        self.assertIsNone(entry["watchdog_pid"])
-        self.assertIsNone(entry["tunnel_pid"])
+        self.assertEqual(entry["error"], "")
+        self.assertNotIn("omarchy-z-image-turbo-colab-99", updated.get("unconfirmed_sessions") or {})
+
+    def test_reconcile_cleans_up_when_real_tunnel_dies_while_real_watchdog_survives(self) -> None:
+        listen_port = free_port()
+        target_port = free_port()
+        deletes: list[str] = []
+
+        def handler(method, path, _query, _headers, _body):
+            if method == "DELETE" and path == "/v2/pods/pod-died-1":
+                deletes.append(path)
+                return 200, {}
+            return 404, {}
+
+        with LocalRunPodServer(handler) as srv:
+            with ScopedEnv({"OMARCHY_RUNPOD_API_BASE": srv.base_url, "RUNPOD_API_KEY": "rpa_test"}):
+                # Spawn a REAL watchdog subprocess AND a REAL tunnel process!
+                wd = self._spawn(
+                    [
+                        sys.executable,
+                        str(Path("engine/cloud_ai.py").resolve()),
+                        "_watchdog",
+                        "ace-step-1.5-turbo-runpod",
+                        "--listen-port",
+                        str(listen_port),
+                        "--target-port",
+                        str(target_port),
+                        "--idle-stop-minutes",
+                        "15",
+                        "--poll-interval",
+                        "1.0",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                tun, tun_start = self._spawn_sleeper([f"127.0.0.1:{target_port}:127.0.0.1:8085", "pod-died-1"])
+                wd_start = cloud_ai._proc_starttime(wd.pid)
+                self.assertIsNotNone(wd_start)
+
+                save_cloud_status(
+                    {
+                        "schema": 1,
+                        "models": {
+                            "ace-step-1.5-turbo-runpod": {
+                                "recipe": "ace-step-1.5-turbo-runpod",
+                                "name": "ACE-Step 1.5 Turbo",
+                                "provider": "runpod",
+                                "session_id": "pod-died-1",
+                                "unit": "active",
+                                "phase": "ready",
+                                "watchdog_pid": wd.pid,
+                                "watchdog_pid_start": int(wd_start),
+                                "tunnel_pid": tun.pid,
+                                "tunnel_pid_start": tun_start,
+                                "internal_port": target_port,
+                            }
+                        },
+                        "providers": {},
+                        "last": "ace-step-1.5-turbo-runpod",
+                    },
+                    sync_bridge=False,
+                )
+
+                # Kill ONLY the real tunnel process; real watchdog stays alive.
+                tun.kill()
+                tun.wait(timeout=3)
+
+                updated = cloud_ai._reconcile_stale_pids()
+
+                self.assertEqual(deletes, ["/v2/pods/pod-died-1"])
+                self.assertTrue(
+                    wait_until(lambda: wd.poll() is not None, timeout_s=3.0),
+                    "Reconciler must send real SIGTERM to surviving watchdog process",
+                )
+                entry = updated["models"]["ace-step-1.5-turbo-runpod"]
+                self.assertEqual(entry["unit"], "inactive")
+                self.assertEqual(entry["phase"], "stopped")
+                self.assertIsNone(entry["session_id"])
+                self.assertIsNone(entry["watchdog_pid"])
+                self.assertIsNone(entry["tunnel_pid"])
+
+    def test_real_watchdog_subprocess_detects_dead_tunnel_and_cleans_up_autonomously(self) -> None:
+        listen_port = free_port()
+        target_port = free_port()
+        deletes: list[str] = []
+
+        def handler(method, path, _query, _headers, _body):
+            if method == "DELETE" and path == "/v2/pods/pod-auto-wd":
+                deletes.append(path)
+                return 200, {}
+            return 404, {}
+
+        with LocalRunPodServer(handler) as srv:
+            with ScopedEnv({"OMARCHY_RUNPOD_API_BASE": srv.base_url, "RUNPOD_API_KEY": "rpa_test"}):
+                wd = self._spawn(
+                    [
+                        sys.executable,
+                        str(Path("engine/cloud_ai.py").resolve()),
+                        "_watchdog",
+                        "ace-step-1.5-turbo-runpod",
+                        "--listen-port",
+                        str(listen_port),
+                        "--target-port",
+                        str(target_port),
+                        "--idle-stop-minutes",
+                        "15",
+                        "--poll-interval",
+                        "0.05",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                tun, tun_start = self._spawn_sleeper([f"127.0.0.1:{target_port}:127.0.0.1:8085", "pod-auto-wd"])
+                wd_start = cloud_ai._proc_starttime(wd.pid)
+                self.assertIsNotNone(wd_start)
+
+                save_cloud_status(
+                    {
+                        "schema": 1,
+                        "models": {
+                            "ace-step-1.5-turbo-runpod": {
+                                "recipe": "ace-step-1.5-turbo-runpod",
+                                "name": "ACE-Step 1.5 Turbo",
+                                "provider": "runpod",
+                                "session_id": "pod-auto-wd",
+                                "unit": "active",
+                                "phase": "ready",
+                                "watchdog_pid": wd.pid,
+                                "watchdog_pid_start": int(wd_start),
+                                "tunnel_pid": tun.pid,
+                                "tunnel_pid_start": tun_start,
+                                "internal_port": target_port,
+                            }
+                        },
+                        "providers": {},
+                        "last": "ace-step-1.5-turbo-runpod",
+                    },
+                    sync_bridge=False,
+                )
+
+                # Kill the tunnel and DO NOT call reconciler — the real watchdog subprocess must notice within ~0.3s!
+                tun.kill()
+                tun.wait(timeout=3)
+
+                self.assertTrue(
+                    wait_until(lambda: wd.poll() is not None, timeout_s=4.0),
+                    "Real watchdog subprocess must exit automatically after its tunnel dies",
+                )
+                self.assertEqual(deletes, ["/v2/pods/pod-auto-wd"])
+                entry = cloud_ai.load_cloud_status()["models"]["ace-step-1.5-turbo-runpod"]
+                self.assertEqual(entry["unit"], "inactive")
+                self.assertEqual(entry["phase"], "stopped")
+                self.assertIsNone(entry["session_id"])
 
     def test_cmd_usage_merges_single_provider_without_wiping_other_providers(self) -> None:
-        from engine.state import load_cloud_usage, save_cloud_usage
-
         save_cloud_usage(
             {
                 "colab": {
@@ -536,21 +766,17 @@ class TestStopAndPidSafety(unittest.TestCase):
                 }
             }
         )
-        fake_rp = mock.Mock()
-        fake_rp.usage.return_value = mock.Mock(
-            provider="runpod",
-            authenticated=True,
-            remaining=15.0,
-            total=None,
-            burn_rate_per_hour=0.0,
-            unit="USD",
-            eligible_gpus=[],
-            active_sessions=[],
-            error="",
-        )
-        args = mock.Mock(provider="runpod", json=True)
-        with mock.patch.object(cloud_ai, "get_driver", return_value=fake_rp):
-            rc = cloud_ai.cmd_usage(args)
+
+        def handler(method, path, _query, _headers, _body):
+            if path == "/v2/billing/balance":
+                return 200, {"balanceAmount": 15.0}
+            if path == "/v2/pods":
+                return 200, {"pods": []}
+            return 404, {}
+
+        with LocalRunPodServer(handler) as srv:
+            with ScopedEnv({"OMARCHY_RUNPOD_API_BASE": srv.base_url, "RUNPOD_API_KEY": "rpa_test"}):
+                rc = cloud_ai.cmd_usage(argparse.Namespace(provider="runpod", json=True))
 
         self.assertEqual(rc, 0)
         stored = load_cloud_usage()
@@ -561,47 +787,47 @@ class TestStopAndPidSafety(unittest.TestCase):
         self.assertEqual(stored["runpod"]["remaining"], 15.0)
 
     def test_cmd_login_key_stdin_rejects_oauth_provider_cleanly(self) -> None:
-        import io
-
-        args = mock.Mock(provider="colab", key_stdin=True)
-        err_buf = io.StringIO()
-        with mock.patch("sys.stderr", err_buf):
-            rc = cloud_ai.cmd_login(args)
-
-        self.assertEqual(rc, 1)
-        self.assertIn("Error:", err_buf.getvalue())
-        self.assertIn("API key", err_buf.getvalue())
+        proc = subprocess.run(
+            [sys.executable, str(Path("engine/cloud_ai.py").resolve()), "login", "colab", "--key-stdin"],
+            input="ignored\n",
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Error:", proc.stderr)
+        self.assertIn("API key", proc.stderr)
 
     def test_cmd_use_records_uncertain_session_id_and_never_provisions_second_pod(self) -> None:
-        fake_drv = mock.Mock()
-        fake_drv.check_availability.return_value = None
-        fake_drv.provision.side_effect = DriverError(
-            "RunPod pod pod_billable_42 did not expose direct SSH within 600s",
-            capacity=False,
-            uncertain_session_id="pod_billable_42",
-        )
-        args = mock.Mock(
-            recipe="inkling-2-mini-runpod",
-            provider="runpod",
-            detach=False,
-            idle_stop_minutes=15,
-            wait_for_gpu=600,
-        )
-        orig_alloc = cloud_ai._allocate_with_wait
-        with (
-            mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv),
-            mock.patch.object(
-                cloud_ai,
-                "_allocate_with_wait",
-                wraps=lambda *a, **kw: orig_alloc(*a, **{**kw, "driver_getter": lambda _p: fake_drv}),
-            ),
-            mock.patch.object(cloud_ai, "_load_live_pricing", return_value={}),
-            mock.patch.object(cloud_ai, "_notify"),
-        ):
-            rc = cloud_ai.cmd_use(args)
+        post_count = [0]
+
+        def handler(method, path, _query, _headers, _body):
+            if method == "GET" and path == "/v2/catalog/gpus":
+                return 200, {"gpus": []}
+            if method == "POST" and path == "/v2/pods":
+                post_count[0] += 1
+                return 200, {"id": "pod_billable_42"}
+            if method == "GET" and path == "/v2/pods/pod_billable_42":
+                return 200, {"id": "pod_billable_42", "status": "ERROR"}
+            if method == "DELETE" and path == "/v2/pods/pod_billable_42":
+                return 500, {"error": "delete failed"}
+            return 404, {}
+
+        with LocalRunPodServer(handler) as srv:
+            with ScopedEnv({"OMARCHY_RUNPOD_API_BASE": srv.base_url, "RUNPOD_API_KEY": "rpa_test"}):
+                rc = cloud_ai.cmd_use(
+                    argparse.Namespace(
+                        recipe="inkling-2-mini-runpod",
+                        kind=None,
+                        provider="runpod",
+                        detach=False,
+                        idle_stop_minutes=15,
+                        wait_for_gpu=60,
+                    )
+                )
 
         self.assertEqual(rc, 1)
-        self.assertEqual(fake_drv.provision.call_count, 1)
+        self.assertEqual(post_count[0], 1)
         st = cloud_ai.load_cloud_status()
         entry = st["models"]["inkling-2-mini-runpod"]
         self.assertEqual(entry["session_id"], "pod_billable_42")
@@ -638,112 +864,250 @@ class TestStopAndPidSafety(unittest.TestCase):
             sync_bridge=False,
         )
 
-        not_found_err = DriverError("No pod found")
-        setattr(not_found_err, "uncertain_not_found", True)
-        fake_drv = mock.Mock()
-        fake_drv.stop.side_effect = not_found_err
+        mode = ["empty"]
 
-        # 1. Ordinary Stop MUST preserve the pending name token when lookup returns empty.
-        with mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv):
-            ok, _err = cloud_ai._stop_one("inkling-2-mini-runpod", cloud_ai.load_cloud_status())
-        self.assertFalse(ok)
-        st = cloud_ai.load_cloud_status()
-        self.assertEqual(st["models"]["inkling-2-mini-runpod"]["session_id"], token)
-        self.assertIn(token, st.get("unconfirmed_sessions") or {})
+        def handler(method, path, _query, _headers, _body):
+            if method == "GET" and path == "/v2/pods":
+                if mode[0] == "offline":
+                    return 503, {"error": "network offline"}
+                return 200, {"pods": []}
+            return 404, {}
 
-        # 2. Network error with --confirm-clear MUST STILL preserve (only uncertain_not_found may clear).
-        fake_drv.stop.side_effect = DriverError("network offline")
-        with mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv):
-            ok_net, _ = cloud_ai._stop_one("inkling-2-mini-runpod", cloud_ai.load_cloud_status(), confirm_clear=True)
-        self.assertFalse(ok_net)
-        st = cloud_ai.load_cloud_status()
-        self.assertEqual(st["models"]["inkling-2-mini-runpod"]["session_id"], token)
+        with LocalRunPodServer(handler) as srv:
+            with ScopedEnv({"OMARCHY_RUNPOD_API_BASE": srv.base_url, "RUNPOD_API_KEY": "rpa_test"}):
+                # 1. Ordinary Stop MUST preserve pending name token when lookup returns empty.
+                ok, _err = cloud_ai._stop_one("inkling-2-mini-runpod", cloud_ai.load_cloud_status())
+                self.assertFalse(ok)
+                st = cloud_ai.load_cloud_status()
+                self.assertEqual(st["models"]["inkling-2-mini-runpod"]["session_id"], token)
+                self.assertIn(token, st.get("unconfirmed_sessions") or {})
 
-        # 3. Explicit --confirm-clear after empty provider lookup resolves and clears both status and unconfirmed_sessions.
-        fake_drv.stop.side_effect = not_found_err
-        with mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv):
-            ok_clear, _ = cloud_ai._stop_one("inkling-2-mini-runpod", cloud_ai.load_cloud_status(), confirm_clear=True)
-            retry_ok = cloud_ai._retry_unconfirmed_sessions({"inkling-2-mini-runpod"}, confirm_clear=True)
-        self.assertTrue(ok_clear)
-        self.assertTrue(retry_ok)
-        st = cloud_ai.load_cloud_status()
-        self.assertIsNone(st["models"]["inkling-2-mini-runpod"]["session_id"])
-        self.assertEqual(st["models"]["inkling-2-mini-runpod"]["unit"], "inactive")
-        self.assertNotIn(token, st.get("unconfirmed_sessions") or {})
+                # 2. Server error with --confirm-clear MUST STILL preserve (only empty lookup may clear).
+                mode[0] = "offline"
+                ok_net, _ = cloud_ai._stop_one("inkling-2-mini-runpod", cloud_ai.load_cloud_status(), confirm_clear=True)
+                self.assertFalse(ok_net)
+                st = cloud_ai.load_cloud_status()
+                self.assertEqual(st["models"]["inkling-2-mini-runpod"]["session_id"], token)
 
-    def test_cmd_use_sends_ephemeral_remote_key_never_shared_local_key(self) -> None:
-        import io
-        from engine.providers.base import SessionHandle, TunnelHandle
-        from engine.state import ensure_api_key
+                # 3. Explicit --confirm-clear after empty provider lookup resolves and clears both status and unconfirmed_sessions.
+                mode[0] = "empty"
+                ok_clear, _ = cloud_ai._stop_one("inkling-2-mini-runpod", cloud_ai.load_cloud_status(), confirm_clear=True)
+                retry_ok = cloud_ai._retry_unconfirmed_sessions({"inkling-2-mini-runpod"}, confirm_clear=True)
+                self.assertTrue(ok_clear)
+                self.assertTrue(retry_ok)
+                st = cloud_ai.load_cloud_status()
+                self.assertIsNone(st["models"]["inkling-2-mini-runpod"]["session_id"])
+                self.assertEqual(st["models"]["inkling-2-mini-runpod"]["unit"], "inactive")
+                self.assertNotIn(token, st.get("unconfirmed_sessions") or {})
 
+    def test_cmd_use_end_to_end_ephemeral_key_translation_over_real_sshd_and_watchdog(self) -> None:
         _, shared_local_key = ensure_api_key()
-        seen_bootstrap_keys: list[str] = []
-        stdin_chunks: list[bytes] = []
+        captured_bootstrap = self._root / "e2e_bootstrap.sh"
+        seen_backend_auth: list[str] = []
 
-        class _CaptureStdin:
-            def write(self, data: bytes) -> int:
-                stdin_chunks.append(data)
-                return len(data)
+        # 1. Real backend HTTP handler pretending to be the remote inference server on rt_port.
+        def backend_handler(_method, _path, _query, headers, _body):
+            seen_backend_auth.append(headers.get("authorization", ""))
+            return 200, {"id": "e2e-ok"}
 
-            def flush(self) -> None:
-                pass
+        cat = cloud_ai.load_catalog()
+        rec_def = cat.recipes["inkling-2-mini-runpod"]
+        rt_def = cat.runtimes[str(rec_def["runtime"])]
+        rt_port = int(rt_def.get("port", 8888))
 
-            def close(self) -> None:
-                pass
-
-        fake_wd = mock.Mock(pid=54321)
-        fake_wd.stdin = _CaptureStdin()
-        seen_wd_argv: list[str] = []
-
-        fake_drv = mock.Mock()
-        fake_drv.check_availability.return_value = True
-        fake_drv.provision.return_value = SessionHandle(
-            provider="runpod",
-            session_id="pod_ephem_1",
-            gpu="A40",
-            recipe_id="inkling-2-mini-runpod",
-            remote_port=8888,
-            local_port=8888,
-            log_path="/tmp/test.log",
+        # 2. Real unprivileged OpenSSH server: ForceCommand captures bootstrap stdin without touching /workspace,
+        #    while AllowTcpForwarding=yes serves the REAL `ssh -N -L` tunnel!
+        rp_drv_setup = RunPodDriver()
+        _kpath, pub_text = rp_drv_setup.ensure_ssh_key()
+        force_cmd = write_executable(
+            self._root / "e2e_force_boot.sh",
+            f'#!/usr/bin/env bash\ncat > "{captured_bootstrap}"\necho ok\nexit 0\n',
         )
-        fake_drv.bootstrap.side_effect = lambda _s, _rt, _r, api_key, on_progress=None: seen_bootstrap_keys.append(api_key)
-        fake_drv.open_tunnel.return_value = TunnelHandle(local_port=40123, remote_port=8888, pid=54320)
+        sshd_dir = self._root / "e2e_sshd"
+        sshd_dir.mkdir(parents=True)
+        host_key = sshd_dir / "host_ed25519"
+        auth_keys = sshd_dir / "authorized_keys"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(host_key)], check=True)
+        auth_keys.write_text(f'command="{force_cmd}" {pub_text}\n', encoding="utf-8")
+        auth_keys.chmod(0o600)
 
-        def fake_popen(argv, **kwargs):
-            seen_wd_argv.extend(argv)
-            return fake_wd
-
-        orig_alloc = cloud_ai._allocate_with_wait
-        args = mock.Mock(
-            recipe="inkling-2-mini-runpod",
-            provider="runpod",
-            detach=False,
-            idle_stop_minutes=15,
-            wait_for_gpu=60,
+        ssh_port = free_port()
+        sshd_bin = "/usr/sbin/sshd" if Path("/usr/sbin/sshd").is_file() else "sshd"
+        self._spawn(
+            [
+                sshd_bin,
+                "-D",
+                "-e",
+                "-f",
+                "/dev/null",
+                "-p",
+                str(ssh_port),
+                "-o",
+                "ListenAddress=127.0.0.1",
+                "-h",
+                str(host_key),
+                "-o",
+                f"AuthorizedKeysFile={auth_keys}",
+                "-o",
+                f"PidFile={sshd_dir / 'sshd.pid'}",
+                "-o",
+                "UsePAM=no",
+                "-o",
+                "StrictModes=no",
+                "-o",
+                "PasswordAuthentication=no",
+                "-o",
+                "PubkeyAuthentication=yes",
+                "-o",
+                "AllowTcpForwarding=yes",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
-        with (
-            mock.patch.object(cloud_ai, "get_driver", return_value=fake_drv),
-            mock.patch.object(
-                cloud_ai,
-                "_allocate_with_wait",
-                wraps=lambda *a, **kw: orig_alloc(*a, **{**kw, "driver_getter": lambda _p: fake_drv}),
-            ),
-            mock.patch.object(cloud_ai, "_load_live_pricing", return_value={}),
-            mock.patch.object(cloud_ai, "_refresh_list", return_value=[]),
-            mock.patch.object(cloud_ai, "_notify"),
-            mock.patch.object(cloud_ai.subprocess, "Popen", side_effect=fake_popen),
-        ):
-            rc = cloud_ai.cmd_use(args)
+        self.assertTrue(wait_until(lambda: _can_tcp("127.0.0.1", ssh_port), timeout_s=5.0))
 
-        self.assertEqual(rc, 0)
-        self.assertEqual(len(seen_bootstrap_keys), 1)
-        remote_key = seen_bootstrap_keys[0]
-        self.assertTrue(len(remote_key) >= 32)
-        self.assertNotEqual(remote_key, shared_local_key)
-        self.assertNotIn(remote_key, seen_wd_argv)
-        self.assertNotIn(shared_local_key, seen_wd_argv)
-        self.assertIn("--remote-key-stdin", seen_wd_argv)
-        self.assertEqual(b"".join(stdin_chunks).decode("utf-8").strip(), remote_key)
+        # 3. Real local RunPod API v2 server pointing ssh.direct to our real LocalSSHD!
+        deletes: list[str] = []
+        user = os.environ.get("USER") or "matias"
+
+        def runpod_handler(method, path, _query, _headers, _body):
+            if method == "GET" and path == "/v2/catalog/gpus":
+                return 200, {
+                    "gpus": [
+                        {
+                            "id": "NVIDIA A40",
+                            "name": "A40",
+                            "memory": 48,
+                            "secure": True,
+                            "community": True,
+                            "price": {"secure": 0.59, "community": 0.35},
+                            "availability": "HIGH",
+                        }
+                    ]
+                }
+            if method == "POST" and path == "/v2/pods":
+                return 200, {"id": "pod_ephem_1"}
+            if method == "GET" and path == "/v2/pods/pod_ephem_1":
+                return 200, {
+                    "id": "pod_ephem_1",
+                    "status": "RUNNING",
+                    "ssh": {"direct": {"host": "127.0.0.1", "port": ssh_port, "username": user}},
+                }
+            if method == "DELETE" and path == "/v2/pods/pod_ephem_1":
+                deletes.append(path)
+                return 200, {}
+            if method == "GET" and path == "/v2/billing/balance":
+                return 200, {"balanceAmount": 25.0}
+            if method == "GET" and path == "/v2/pods":
+                return 200, {"pods": []}
+            return 404, {}
+
+        with _FixedPortHTTPServer(rt_port, backend_handler):
+            with LocalRunPodServer(runpod_handler) as rp_srv:
+                with ScopedEnv({"OMARCHY_RUNPOD_API_BASE": rp_srv.base_url, "RUNPOD_API_KEY": "rpa_test"}):
+                    rc = cloud_ai.cmd_use(
+                        argparse.Namespace(
+                            recipe="inkling-2-mini-runpod",
+                            kind=None,
+                            provider="runpod",
+                            detach=False,
+                            idle_stop_minutes=15,
+                            wait_for_gpu=30,
+                        )
+                    )
+                    try:
+                        self.assertEqual(rc, 0)
+                        st = cloud_ai.load_cloud_status()["models"]["inkling-2-mini-runpod"]
+                        wd_pid = st["watchdog_pid"]
+                        tun_pid = st["tunnel_pid"]
+                        wd_port = int(st["port"])
+                        self.assertTrue(wd_pid and tun_pid)
+
+                        # Extract the ephemeral key sent over real SSH bootstrap.
+                        boot_script = captured_bootstrap.read_text(encoding="utf-8")
+                        m_key = [
+                            ln.split("=", 1)[1].strip().strip("'\"")
+                            for ln in boot_script.splitlines()
+                            if ln.startswith("export OMARCHY_CLOUD_API_KEY=")
+                        ]
+                        self.assertEqual(len(m_key), 1)
+                        remote_key = m_key[0]
+                        self.assertGreaterEqual(len(remote_key), 32)
+                        self.assertNotEqual(remote_key, shared_local_key)
+
+                        # Verify real /proc/<wd_pid>/cmdline NEVER exposes either key!
+                        wd_cmdline = " ".join(cloud_ai._proc_cmdline(wd_pid))
+                        self.assertNotIn(remote_key, wd_cmdline)
+                        self.assertNotIn(shared_local_key, wd_cmdline)
+                        self.assertIn("--remote-key-stdin", wd_cmdline)
+
+                        # Wait for real watchdog HTTP server, send REAL HTTP request with SHARED LOCAL KEY ->
+                        # must traverse real watchdog + real SSH tunnel and arrive with EPHEMERAL REMOTE KEY!
+                        self.assertTrue(wait_until(lambda: _can_tcp("127.0.0.1", wd_port), timeout_s=5.0))
+                        req = urllib.request.Request(
+                            f"http://127.0.0.1:{wd_port}/v1/models",
+                            headers={"Authorization": f"Bearer {shared_local_key}"},
+                        )
+                        with urllib.request.urlopen(req, timeout=5) as resp:
+                            body = json.loads(resp.read().decode("utf-8"))
+                        self.assertEqual(body["id"], "e2e-ok")
+                        self.assertEqual(seen_backend_auth, [f"Bearer {remote_key}"])
+                    finally:
+                        ok_stop, _ = cloud_ai._stop_one("inkling-2-mini-runpod", cloud_ai.load_cloud_status())
+                        self.assertTrue(ok_stop)
+                        self.assertEqual(deletes, ["/v2/pods/pod_ephem_1"])
+
+
+class _FixedPortHTTPServer(LocalRunPodServer):
+    def __init__(self, port: int, handler) -> None:
+        super().__init__(handler)
+        self._fixed_port = port
+
+    def start(self) -> "_FixedPortHTTPServer":
+        import http.server
+        import threading
+        import urllib.parse
+
+        srv_self = self
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:
+                parsed = urllib.parse.urlsplit(self.path)
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                code, payload = srv_self._handler("GET", parsed.path, {}, hdrs, None)
+                out = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(out)
+
+        class _S(http.server.ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        httpd = _S(("127.0.0.1", self._fixed_port), _H)
+        self._httpd = httpd
+        self.base_url = f"http://127.0.0.1:{self._fixed_port}"
+        self._thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        self._thread.start()
+        return self
+
+
+def _can_tcp(host: str, port: int) -> bool:
+    import socket
+
+    try:
+        with socket.create_connection((host, port), timeout=0.2):
+            return True
+    except OSError:
+        return False
 
 
 if __name__ == "__main__":

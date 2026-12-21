@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "SSH-istunto varattu — napsauta lokeja varten",
   "cloud.err.startTimeout": "Käynnistys aikakatkaistiin — napsauta lokeja varten",
   "cloud.err.startFailed": "Käynnistys epäonnistui — napsauta lokeja varten",
+  "cloud.err.stopUnconfirmed": "Pysäytystä ei vahvistettu — yritetään uudelleen automaattisesti (klikkaa lokeja)",
   "cloud.phase.waitingGpu": "Odotetaan GPU:ta...",
   "cloud.phase.checkingCache": "Tarkistetaan binäärivälimuistia",
   "cloud.phase.sshReset": "Yhdistetään SSH uudelleen..."

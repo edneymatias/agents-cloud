@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "SSH-session upptagen — klicka för loggar",
   "cloud.err.startTimeout": "Timeout vid start — klicka för loggar",
   "cloud.err.startFailed": "Start misslyckades — klicka för loggar",
+  "cloud.err.stopUnconfirmed": "Stopp obekräftat — försöker igen automatiskt (klicka för loggar)",
   "cloud.phase.waitingGpu": "Väntar på GPU...",
   "cloud.phase.checkingCache": "Kontrollerar binärcache",
   "cloud.phase.sshReset": "Återansluter SSH..."
