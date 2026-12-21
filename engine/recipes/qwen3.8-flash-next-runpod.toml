@@ -8,21 +8,21 @@ input = ["text"]
 [[target]]
 provider = "runpod"
 gpu = "A100 PCIe"
-cost_rate = 1.19
+cost_rate = 2.09
 cost_unit = "USD/h"
 cold_start_s = 80
 
 [[target]]
 provider = "runpod"
 gpu = "A100 SXM"
-cost_rate = 1.39
+cost_rate = 2.19
 cost_unit = "USD/h"
 cold_start_s = 75
 
 [[target]]
 provider = "runpod"
 gpu = "RTX PRO 6000"
-cost_rate = 1.69
+cost_rate = 2.69
 cost_unit = "USD/h"
 cold_start_s = 70
 

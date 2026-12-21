@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "Sesi SSH sibuk — klik untuk log",
   "cloud.err.startTimeout": "Waktu mulai habis — klik untuk log",
   "cloud.err.startFailed": "Gagal memulai — klik untuk log",
+  "cloud.err.stopUnconfirmed": "Penghentian belum terkonfirmasi — mencoba ulang otomatis (klik untuk log)",
   "cloud.phase.waitingGpu": "Menunggu GPU...",
   "cloud.phase.checkingCache": "Memeriksa cache biner",
   "cloud.phase.sshReset": "Menyambung ulang SSH..."

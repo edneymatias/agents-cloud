@@ -1,0 +1,58 @@
+# Tongyi-MAI's Z-Image Turbo (INT8 ConvRot, 8 steps, Apache 2.0) on Google Colab L4 / A100 / G4.
+# Fast photorealistic image generation (~3.3s at 1024x1024) via static sd-server x86_64 CUDA.
+name = "Z-Image Turbo"
+vendor = "alibaba"
+kind = "image"
+edit = false
+runtime = "sdcpp-x86-cuda"
+download_gib = 10.07
+
+[[target]]
+provider = "colab"
+gpu = "L4"
+cost_rate = 4.82
+cost_unit = "CU/h"
+cold_start_s = 75
+warm_start_s = 12
+
+[[target]]
+provider = "colab"
+gpu = "A100"
+cost_rate = 11.77
+cost_unit = "CU/h"
+cold_start_s = 75
+warm_start_s = 12
+
+[[target]]
+provider = "colab"
+gpu = "G4"
+cost_rate = 10.05
+cost_unit = "CU/h"
+cold_start_s = 75
+warm_start_s = 12
+
+[[artifacts]]
+repo = "Comfy-Org/Z-Image-Turbo"
+revision = "6fc90a3b1b653e935a0d175e260736de25b84df5"
+license = "apache-2.0"
+files = ["split_files/diffusion_models/z_image_turbo_int8_convrot.safetensors", "split_files/vae/ae.safetensors"]
+model = "split_files/diffusion_models/z_image_turbo_int8_convrot.safetensors"
+vae = "split_files/vae/ae.safetensors"
+
+[[artifacts]]
+repo = "unsloth/Qwen3-4B-Instruct-2507-GGUF"
+revision = "a06e946bb6b655725eafa393f4a9745d460374c9"
+license = "apache-2.0"
+files = ["Qwen3-4B-Instruct-2507-Q8_0.gguf"]
+text_encoder = "Qwen3-4B-Instruct-2507-Q8_0.gguf"
+
+[[variant]]
+peak_ram_gib = 4
+peak_gpu_gib = 15
+
+[tunnel]
+local_port = 1234
+idle_stop_minutes = 15
+
+[server]
+args = ["--cfg-scale", "1.0", "--steps", "8"]

@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import time
 from pathlib import Path
@@ -21,6 +22,7 @@ from .base import (
     SessionHandle,
     TunnelHandle,
     UsageSnapshot,
+    run_cancelable_ssh,
 )
 
 # Fast retry schedule for transient Colab 503 capacity responses so multi-GPU
@@ -199,13 +201,27 @@ class ColabDriver(CloudDriver):
     def __init__(
         self,
         cli_bin: str | None = None,
-        retry_delays: tuple[int, ...] = DEFAULT_RETRY_DELAYS,
+        retry_delays: tuple[float, ...] = DEFAULT_RETRY_DELAYS,
         log_dir: Path | None = None,
+        venv_dir: Path | None = None,
+        lockfile_path: Path | None = None,
+        bootstrap_429_delays: tuple[float, ...] | None = None,
+        provision_timeout_s: float = 90.0,
+        tunnel_wait_timeout_s: float = 45.0,
+        stop_retry_delays: tuple[float, ...] = (3.0, 6.0, 12.0),
     ) -> None:
         env_bin = os.environ.get("OMARCHY_COLAB_BIN", "").strip()
         self._explicit_cli = bool(cli_bin or env_bin)
         self.cli_bin = cli_bin or env_bin or "colab"
         self.retry_delays = retry_delays
+        self._custom_venv_dir = venv_dir
+        self._custom_lockfile_path = lockfile_path
+        self.bootstrap_429_delays = (
+            bootstrap_429_delays if bootstrap_429_delays is not None else self.BOOTSTRAP_SSH_429_DELAYS
+        )
+        self.provision_timeout_s = max(0.05, float(provision_timeout_s))
+        self.tunnel_wait_timeout_s = max(0.2, float(tunnel_wait_timeout_s))
+        self.stop_retry_delays = tuple(float(d) for d in stop_retry_delays)
         self.log_dir = log_dir or (
             Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
             / "omarchy"
@@ -214,11 +230,15 @@ class ColabDriver(CloudDriver):
         )
 
     def _venv_dir(self) -> Path:
+        if self._custom_venv_dir is not None:
+            return self._custom_venv_dir
         data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
         sha = self._lockfile_sha256()[:16] or "unverified"
         return data_home / "omarchy" / "cloud-models" / f"colab-venv-{sha}"
 
     def _lockfile_path(self) -> Path:
+        if self._custom_lockfile_path is not None:
+            return self._custom_lockfile_path
         return Path(__file__).resolve().with_name("colab-cli.requirements.txt")
 
     def _lockfile_sha256(self) -> str:
@@ -265,7 +285,7 @@ class ColabDriver(CloudDriver):
     def _run(
         self,
         args: list[str],
-        timeout: int = 120,
+        timeout: float = 120,
         check: bool = False,
         extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
@@ -493,7 +513,7 @@ class ColabDriver(CloudDriver):
             try:
                 proc = self._run(
                     ["new", "-s", session_name, "--gpu", gpu],
-                    timeout=90,
+                    timeout=self.provision_timeout_s,
                     extra_env={"COLAB_CLI_ASSIGN_RETRIES": "0"},
                 )
             except DriverError as exc:
@@ -590,6 +610,8 @@ class ColabDriver(CloudDriver):
         proxy_cmd = shlex.join([binary, "ssh", "--proxy-mode", "-s", session_id, "-i", str(key_path)])
         return [
             "ssh",
+            "-F",
+            "/dev/null",
             "-i",
             str(key_path),
             "-o",
@@ -599,7 +621,7 @@ class ColabDriver(CloudDriver):
             "-o",
             "UserKnownHostsFile=/dev/null",
             "-o",
-            "ServerAliveInterval=20",
+            "ServerAliveInterval=15",
             "-o",
             "ServerAliveCountMax=6",
             "-o",
@@ -650,6 +672,7 @@ class ColabDriver(CloudDriver):
         recipe: dict[str, Any],
         api_key: str,
         on_progress: ProgressCallback | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> None:
         """Execute the runtime bootstrap script on the allocated Colab runtime via `colab ssh -- bash`."""
         bootstrap_script = str(runtime.get("bootstrap_script") or "").strip()
@@ -705,15 +728,43 @@ if [ -z "$TBE_ADDR" ]; then
   TBE_ADDR="$(grep -a -h -m1 '^TBE_RUNTIME_ADDR=' /proc/[0-9]*/environ 2>/dev/null | head -n1 | cut -d= -f2- || true)"
 fi
 TBE_ADDR="${TBE_ADDR:-172.28.0.1:8011}"
+PREV_RCHAR=""
 ABSENT=0
 while true; do
   sleep 30
-  if pgrep -f '^sshd(-session)?:[[:space:]]+[a-zA-Z0-9._-]+(@(notty|pts)|[[:space:]]*$)' >/dev/null 2>&1; then
+  PIDS="$(pgrep -f '^sshd(-session)?:[[:space:]]+[a-zA-Z0-9._-]+(@(notty|pts)|[[:space:]]*$)' 2>/dev/null || true)"
+  ALIVE=0
+  if [ -n "$PIDS" ]; then
+    CUR_RCHAR=0
+    READABLE=0
+    for p in $PIDS; do
+      if [ -r "/proc/$p/io" ]; then
+        val="$(awk '/^rchar:/ {print $2; exit}' "/proc/$p/io" 2>/dev/null || true)"
+        if [ -n "$val" ]; then
+          CUR_RCHAR=$((CUR_RCHAR + val))
+          READABLE=1
+        fi
+      fi
+    done
+    # Require advancing sshd read bytes (driven by client ServerAliveInterval=15)
+    # so a half-open orphan sshd left behind by a suspended laptop cannot keep
+    # resetting the dead-man's-switch.
+    if [ "$READABLE" -eq 0 ]; then
+      ALIVE=1
+    elif [ -z "$PREV_RCHAR" ] || [ "$CUR_RCHAR" -gt "$PREV_RCHAR" ]; then
+      ALIVE=1
+    fi
+    PREV_RCHAR="$CUR_RCHAR"
+  else
+    PREV_RCHAR=""
+  fi
+  if [ "$ALIVE" -eq 1 ]; then
     ABSENT=0
   else
     ABSENT=$((ABSENT + 30))
     if [ "$ABSENT" -ge "$LIMIT" ]; then
-      if python3 -c 'import sys, urllib.request; resp = urllib.request.urlopen(urllib.request.Request(f"http://{sys.argv[1]}/unassign", method="POST"), timeout=10); sys.exit(0 if 200 <= resp.status < 300 else 1)' "$TBE_ADDR" >/dev/null 2>&1; then
+      echo "[$(date -Is)] remote-watchdog: no live SSH traffic for ${ABSENT}s (limit=${LIMIT}s); unassigning via ${TBE_ADDR}" >&2
+      if python3 -c 'import sys, urllib.request; resp = urllib.request.urlopen(urllib.request.Request(f"http://{sys.argv[1]}/unassign", data=b"", method="POST"), timeout=10); sys.exit(0 if 200 <= resp.status < 300 else 1)' "$TBE_ADDR"; then
         exit 0
       fi
     fi
@@ -722,7 +773,7 @@ done
 OMARCHY_WD
 chmod 700 /content/omarchy-cloud/remote-watchdog.sh
 pkill -f '/content/omarchy-cloud/remote-watchdog.sh' 2>/dev/null || true
-nohup /content/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SECONDS}" >/dev/null 2>&1 < /dev/null &
+nohup /content/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SECONDS}" >> /content/omarchy-cloud/remote-watchdog.log 2>&1 < /dev/null &
 """
 
         exports = "\n".join(f"export {k}={shlex.quote(v)}" for k, v in env_vars.items())
@@ -753,22 +804,23 @@ nohup /content/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SECON
         rc = 1
         last_ssh_busy = False
         for attempt in range(1, max_attempts + 1):
+            if should_cancel and should_cancel():
+                raise DriverError("Bootstrap cancelled.", cancelled=True)
             start_offset = log_file.stat().st_size if log_file.exists() else 0
             with log_file.open("a", encoding="utf-8") as lf:
                 lf.write(f"\n--- Bootstrap attempt {attempt}/{max_attempts} at {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n")
+                lf.flush()
                 try:
-                    proc = subprocess.run(
+                    rc = run_cancelable_ssh(
                         ssh_cmd,
-                        input=full_script,
-                        stdout=lf,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        timeout=1800,
+                        full_script,
+                        lf,
+                        timeout_s=1800.0,
+                        should_cancel=should_cancel,
                     )
                 except subprocess.TimeoutExpired as exc:
                     lf.write("\n--- Bootstrap timed out after 1800s ---\n")
                     raise DriverError("Bootstrap timed out on Colab — click for logs") from exc
-            rc = proc.returncode
             if rc == 0 or rc == 42:
                 break
 
@@ -788,8 +840,8 @@ nohup /content/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SECON
 
             if attempt < max_attempts:
                 if last_ssh_busy or broken_pipe:
-                    idx = min(attempt - 1, len(self.BOOTSTRAP_SSH_429_DELAYS) - 1)
-                    wait_s = self.BOOTSTRAP_SSH_429_DELAYS[idx]
+                    idx = min(attempt - 1, len(self.bootstrap_429_delays) - 1)
+                    wait_s = self.bootstrap_429_delays[idx]
                     if on_progress:
                         on_progress(
                             "downloading",
@@ -798,7 +850,8 @@ nohup /content/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SECON
                         )
                 else:
                     wait_s = attempt * 5
-                time.sleep(wait_s)
+                if self._interruptible_sleep(wait_s, should_cancel):
+                    raise DriverError("Bootstrap cancelled.", cancelled=True)
 
         if rc != 0:
             if last_ssh_busy:
@@ -828,6 +881,8 @@ nohup /content/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SECON
         proxy_cmd = shlex.join([binary, "ssh", "--proxy-mode", "-s", session.session_id, "-i", str(key_path)])
         ssh_args = [
             "ssh",
+            "-F",
+            "/dev/null",
             "-N",
             "-i",
             str(key_path),
@@ -874,8 +929,26 @@ nohup /content/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SECON
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-        session.tunnel_pid = proc.pid
-        return TunnelHandle(local_port=local_port, remote_port=remote_port, pid=proc.pid)
+
+        deadline = time.monotonic() + self.tunnel_wait_timeout_s
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise DriverError(f"Colab SSH tunnel exited early (code {proc.returncode})")
+            try:
+                with socket.create_connection(("127.0.0.1", int(local_port)), timeout=1.0):
+                    session.tunnel_pid = proc.pid
+                    return TunnelHandle(local_port=local_port, remote_port=remote_port, pid=proc.pid)
+            except OSError:
+                time.sleep(0.25)
+
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        raise DriverError(f"Timed out opening Colab SSH tunnel on 127.0.0.1:{local_port}")
 
     def status(self, session_id: str) -> str:
         ok, _ = self.is_available()
@@ -897,14 +970,32 @@ nohup /content/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SECON
         ok, reason = self.is_available()
         if not ok:
             raise DriverError(reason or "google-colab-cli is not available to stop the remote session.")
-        proc = self._run(["stop", "-s", session_id], timeout=60)
-        if proc.returncode == 0:
-            return
-        combined = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
-        if any(tok in combined for tok in ("not found", "does not exist", "no such session", "already stopped")):
-            return
-        detail = summarize_colab_error(proc.stderr or proc.stdout or "", "")
-        raise DriverError(detail or f"Failed to stop Colab session {session_id} (exit {proc.returncode})")
+        transient_tokens = (
+            "aborted",
+            "name resolution",
+            "temporary failure",
+            "connectionerror",
+            "max retries exceeded",
+            "timed out",
+        )
+        delays = (0.0, *self.stop_retry_delays)
+        last_detail = ""
+        last_rc = 1
+        for attempt_idx, delay in enumerate(delays):
+            if delay > 0:
+                time.sleep(delay)
+            proc = self._run(["stop", "-s", session_id], timeout=60)
+            if proc.returncode == 0:
+                return
+            combined = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
+            if any(tok in combined for tok in ("not found", "does not exist", "no such session", "already stopped")):
+                return
+            last_rc = proc.returncode
+            last_detail = summarize_colab_error(proc.stderr or proc.stdout or "", "")
+            is_transient = any(tok in combined for tok in transient_tokens)
+            if not is_transient or attempt_idx == len(delays) - 1:
+                break
+        raise DriverError(last_detail or f"Failed to stop Colab session {session_id} (exit {last_rc})")
 
     def logs(self, session_id: str, lines: int = 100) -> str:
         # Prefer local captured bootstrap/tunnel log matching session_id or recipe.

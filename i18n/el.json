@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "Η συνεδρία SSH είναι απασχολημένη — κλικ για αρχεία καταγραφής",
   "cloud.err.startTimeout": "Λήξη χρόνου εκκίνησης — κλικ για αρχεία καταγραφής",
   "cloud.err.startFailed": "Αποτυχία εκκίνησης — κλικ για αρχεία καταγραφής",
+  "cloud.err.stopUnconfirmed": "Μη επιβεβαιωμένη διακοπή — αυτόματη επανάληψη (κλικ για αρχεία καταγραφής)",
   "cloud.phase.waitingGpu": "Αναμονή για GPU...",
   "cloud.phase.checkingCache": "Έλεγχος προσωρινής μνήμης",
   "cloud.phase.sshReset": "Επανασύνδεση SSH..."

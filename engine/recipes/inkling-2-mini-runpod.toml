@@ -7,36 +7,50 @@ input = ["text"]
 
 [[target]]
 provider = "runpod"
+gpu = "RTX A5000"
+cost_rate = 0.27
+cost_unit = "USD/h"
+cold_start_s = 65
+
+[[target]]
+provider = "runpod"
+gpu = "RTX PRO 4000"
+cost_rate = 0.57
+cost_unit = "USD/h"
+cold_start_s = 60
+
+[[target]]
+provider = "runpod"
 gpu = "A40"
-cost_rate = 0.35
+cost_rate = 0.59
 cost_unit = "USD/h"
 cold_start_s = 60
 
 [[target]]
 provider = "runpod"
 gpu = "RTX A6000"
-cost_rate = 0.33
+cost_rate = 0.69
 cost_unit = "USD/h"
 cold_start_s = 60
 
 [[target]]
 provider = "runpod"
 gpu = "RTX PRO 4500"
-cost_rate = 0.34
+cost_rate = 0.72
 cost_unit = "USD/h"
 cold_start_s = 55
 
 [[target]]
 provider = "runpod"
 gpu = "L40"
-cost_rate = 0.69
+cost_rate = 0.82
 cost_unit = "USD/h"
 cold_start_s = 55
 
 [[target]]
 provider = "runpod"
 gpu = "A100 SXM"
-cost_rate = 1.39
+cost_rate = 2.19
 cost_unit = "USD/h"
 cold_start_s = 50
 

@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "Session SSH occupée — cliquez pour les journaux",
   "cloud.err.startTimeout": "Délai de démarrage dépassé — cliquez pour les journaux",
   "cloud.err.startFailed": "Échec du démarrage — cliquez pour les journaux",
+  "cloud.err.stopUnconfirmed": "Arrêt non confirmé — nouvelle tentative automatique (cliquer pour les journaux)",
   "cloud.phase.waitingGpu": "En attente d'un GPU...",
   "cloud.phase.checkingCache": "Vérification du cache binaire",
   "cloud.phase.sshReset": "Reconnexion SSH..."

@@ -1,0 +1,71 @@
+# MiniMax H3 (video + synchronized audio, 4-step turbo LoRA) on Google Colab L4 / A100 / G4.
+# Reuses Omarchy's pinned MiniMax H3 artifacts via static sd-server x86_64 CUDA.
+name = "MiniMax H3"
+vendor = "minimax"
+kind = "video"
+runtime = "sdcpp-x86-cuda"
+download_gib = 22.64
+
+[[target]]
+provider = "colab"
+gpu = "L4"
+cost_rate = 4.82
+cost_unit = "CU/h"
+cold_start_s = 110
+warm_start_s = 15
+
+[[target]]
+provider = "colab"
+gpu = "A100"
+cost_rate = 11.77
+cost_unit = "CU/h"
+cold_start_s = 110
+warm_start_s = 15
+
+[[target]]
+provider = "colab"
+gpu = "G4"
+cost_rate = 10.05
+cost_unit = "CU/h"
+cold_start_s = 110
+warm_start_s = 15
+
+[[artifacts]]
+repo = "leejet/MiniMax-H3-GGUF"
+revision = "eee1dd2f05b755b28bd1b785925cbfeebfcba9d9"
+license = "other: minimax-h3-community-license-agreement"
+files = ["minimax_h3_fl2va_pruned-Q4_K_M.gguf"]
+model = "minimax_h3_fl2va_pruned-Q4_K_M.gguf"
+
+[[artifacts]]
+repo = "PrunaAI/P-H3-Image-Comfy"
+revision = "44a0fb73f299da1bb715bdb5ff59ce3fd3c6f543"
+license = "other: minimax-h3-community-license-agreement"
+files = ["text_encoders/p-h3-image_text_encoder_int8_convrot.safetensors"]
+text_encoder = "text_encoders/p-h3-image_text_encoder_int8_convrot.safetensors"
+
+[[artifacts]]
+repo = "Comfy-Org/MiniMax-H3"
+revision = "4b53a35191437de05370da548e59aeabe2a5a09a"
+license = "other: minimax-h3-community-license-agreement"
+files = ["vae/minimax_h3_video_vae_fp16.safetensors", "vae/minimax_h3_audio_vae_fp32.safetensors", "loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors"]
+vae = "vae/minimax_h3_video_vae_fp16.safetensors"
+audio_vae = "vae/minimax_h3_audio_vae_fp32.safetensors"
+lora = "loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors"
+
+[[variant]]
+peak_ram_gib = 8
+peak_gpu_gib = 21.8
+
+[video]
+fps = 24
+max_seconds = 5
+reference_frames = 56
+gib_per_frame = 0.022
+
+[tunnel]
+local_port = 1234
+idle_stop_minutes = 15
+
+[server]
+args = ["--cfg-scale", "1.0", "--steps", "4", "--flash-attn", "on", "--vae-tiling"]

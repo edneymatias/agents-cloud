@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "SSH-sessie bezet — klik voor logs",
   "cloud.err.startTimeout": "Time-out bij starten — klik voor logs",
   "cloud.err.startFailed": "Starten mislukt — klik voor logs",
+  "cloud.err.stopUnconfirmed": "Stoppen niet bevestigd — wordt automatisch opnieuw geprobeerd (klik voor logboeken)",
   "cloud.phase.waitingGpu": "Wachten op GPU...",
   "cloud.phase.checkingCache": "Binaire cache controleren",
   "cloud.phase.sshReset": "SSH opnieuw verbinden..."

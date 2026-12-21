@@ -17,17 +17,25 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-from .base import CloudDriver, DriverError, ProgressCallback, SessionHandle, TunnelHandle, UsageSnapshot
+from .base import (
+    CloudDriver,
+    DriverError,
+    ProgressCallback,
+    SessionHandle,
+    TunnelHandle,
+    UsageSnapshot,
+    run_cancelable_ssh,
+)
 
 API_BASE_URL = "https://api.runpod.io"
 DEFAULT_TIMEOUT_S = 20
 DEFAULT_POD_IMAGE = "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404"
 DEFAULT_CONTAINER_DISK_GB = 120
 # RunPod REST API v2 reports status="RUNNING" immediately (~1.5s) before image pull finishes
-# and ssh.direct appears, so we use a single 600s ceiling until ssh.direct is exposed,
-# plus a dedicated 90s TCP readiness budget once ssh.direct is assigned.
-PROVISION_POLL_TIMEOUT_S = 600
-SSH_READY_TIMEOUT_S = 90
+# and ssh.direct appears. Healthy pods expose ssh.direct in 4-30s; cap at 90s so NAT-only or
+# wedged Community hosts fail fast, clean up, and fall back to Secure Cloud / next GPU target.
+PROVISION_POLL_TIMEOUT_S = 90
+SSH_READY_TIMEOUT_S = 45
 CREATE_RECONCILE_WINDOW_S = 60
 CREATE_RECONCILE_INTERVAL_S = 5.0
 
@@ -107,16 +115,42 @@ class RunPodDriver(CloudDriver):
     display_name = "RunPod"
     cost_unit = "USD/h"
     supports_api_key_login = True
+    supports_cloud_tiers = True
 
     def __init__(
         self,
-        base_url: str = API_BASE_URL,
+        base_url: str | None = None,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         pod_image: str = DEFAULT_POD_IMAGE,
+        poll_interval_s: float = 3.0,
+        poll_timeout_s: float = PROVISION_POLL_TIMEOUT_S,
+        ssh_ready_timeout_s: float = SSH_READY_TIMEOUT_S,
+        create_reconcile_window_s: float = CREATE_RECONCILE_WINDOW_S,
+        create_reconcile_interval_s: float = CREATE_RECONCILE_INTERVAL_S,
+        bootstrap_retry_delays: tuple[float, ...] = (5.0, 10.0, 15.0),
+        allowed_tiers: tuple[str, ...] | None = None,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
+        resolved_base = base_url
+        if not resolved_base:
+            env_base = os.environ.get("OMARCHY_RUNPOD_API_BASE", "").strip()
+            if env_base:
+                parsed = urllib.parse.urlparse(env_base)
+                if parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost"):
+                    resolved_base = env_base
+        self.base_url = (resolved_base or API_BASE_URL).rstrip("/")
         self.timeout_s = timeout_s
         self.pod_image = pod_image
+        self.poll_interval_s = max(0.01, float(poll_interval_s))
+        self.poll_timeout_s = max(0.05, float(poll_timeout_s))
+        self.ssh_ready_timeout_s = max(0.05, float(ssh_ready_timeout_s))
+        self.create_reconcile_window_s = max(0.05, float(create_reconcile_window_s))
+        self.create_reconcile_interval_s = max(0.01, float(create_reconcile_interval_s))
+        self.bootstrap_retry_delays = tuple(float(d) for d in bootstrap_retry_delays)
+        self.allowed_tiers = (
+            tuple(str(t).strip().upper() for t in allowed_tiers if str(t).strip())
+            if allowed_tiers is not None
+            else None
+        )
         self.log_dir = _state_dir() / "logs"
         self._gpu_cache: tuple[float, list[dict[str, Any]]] | None = None
 
@@ -205,6 +239,8 @@ class RunPodDriver(CloudDriver):
     def _ssh_base_args(self, key_path: Path, host: str, port: int, user: str) -> list[str]:
         return [
             "ssh",
+            "-F",
+            "/dev/null",
             "-i",
             str(key_path),
             "-o",
@@ -458,14 +494,32 @@ class RunPodDriver(CloudDriver):
                 return g
         return None
 
-    def check_availability(self, gpu: str) -> bool | None:
+    def check_availability(
+        self,
+        gpu: str,
+        allowed_tiers: tuple[str, ...] | None = None,
+        *,
+        use_cache: bool = False,
+    ) -> bool | None:
         try:
-            entry = self._find_gpu_entry(gpu, use_cache=False)
+            entry = self._find_gpu_entry(gpu, use_cache=use_cache)
         except DriverError:
             return None
         if not entry:
             # Unknown GPU returns None so allocator calls provision() and fails fast instead of waiting 30m.
             return None
+        eff_tiers = (
+            tuple(str(t).strip().upper() for t in allowed_tiers if str(t).strip())
+            if allowed_tiers is not None
+            else self.allowed_tiers
+        )
+        if eff_tiers is not None:
+            tier_ok = (
+                ("SECURE" in eff_tiers and entry.get("secure_cloud"))
+                or ("COMMUNITY" in eff_tiers and entry.get("community_cloud"))
+            )
+            if not tier_ok:
+                return False
         stock = entry["stock_status"].strip().upper()
         if stock == "NONE":
             return False
@@ -508,7 +562,7 @@ class RunPodDriver(CloudDriver):
         returns its ID so the caller can adopt it or terminate it cleanly; if unresolved after
         the window, retains `name:<pod_name>` in `uncertain_session_id` for durable cleanup.
         """
-        deadline = time.monotonic() + CREATE_RECONCILE_WINDOW_S
+        deadline = time.monotonic() + self.create_reconcile_window_s
         attempt = 0
         while True:
             attempt += 1
@@ -523,7 +577,7 @@ class RunPodDriver(CloudDriver):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            time.sleep(min(CREATE_RECONCILE_INTERVAL_S, remaining))
+            time.sleep(min(self.create_reconcile_interval_s, remaining))
 
         raise DriverError(
             f"RunPod pod creation status uncertain ({pod_name}) — pending cleanup; retry Stop or check the RunPod dashboard.",
@@ -557,6 +611,7 @@ class RunPodDriver(CloudDriver):
         recipe_id: str,
         on_progress: ProgressCallback | None = None,
         should_cancel: Callable[[], bool] | None = None,
+        allowed_tiers: tuple[str, ...] | None = None,
     ) -> SessionHandle:
         _, pub_key = self.ensure_ssh_key()
         self.log_dir.mkdir(parents=True, exist_ok=True)
@@ -571,25 +626,36 @@ class RunPodDriver(CloudDriver):
         if catalog_gpus and entry is None:
             raise DriverError(f"RunPod GPU '{gpu}' not found in the live catalog.", capacity=False)
         gpu_id = entry["id"] if entry else str(gpu)
-        # Prefer Community Cloud (40-60% cheaper), automatically falling back to Secure Cloud.
+        # Prefer Secure Cloud (enterprise datacenters, reliable direct SSH & bandwidth),
+        # falling back to Community Cloud only when Secure Cloud has no stock or healthy hosts.
         tiers: list[str] = []
-        if not entry or entry.get("community_cloud"):
-            tiers.append("COMMUNITY")
         if not entry or entry.get("secure_cloud"):
             tiers.append("SECURE")
+        if not entry or entry.get("community_cloud"):
+            tiers.append("COMMUNITY")
         if not tiers:
-            tiers = ["COMMUNITY", "SECURE"]
+            tiers = ["SECURE", "COMMUNITY"]
+        eff_tiers = (
+            tuple(str(t).strip().upper() for t in allowed_tiers if str(t).strip())
+            if allowed_tiers is not None
+            else self.allowed_tiers
+        )
+        if eff_tiers is not None:
+            tiers = [t for t in tiers if t in eff_tiers]
+            if not tiers:
+                raise DriverError(
+                    f"RunPod {gpu} is not available on {', '.join(eff_tiers)} cloud",
+                    capacity=True,
+                )
 
         _append_log(
             log_path,
             f"\n=== Provisioning {recipe_id} on RunPod {gpu} ({gpu_id}) at {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n",
         )
 
-        pod_id = ""
-        pod_name_created = ""
-        chosen_tier = ""
         last_err = ""
         saw_capacity_failure = False
+        saw_host_failure = False
         for idx, tier in enumerate(tiers):
             if should_cancel and should_cancel():
                 raise DriverError("Allocation cancelled.", cancelled=True, capacity=False)
@@ -607,6 +673,7 @@ class RunPodDriver(CloudDriver):
                 # Inject only our dedicated public key — NEVER RUNPOD_API_KEY.
                 "env": {"PUBLIC_KEY": pub_key},
             }
+            pod_id = ""
             try:
                 created = self._request("POST", "/v2/pods", body=payload)
             except DriverError as exc:
@@ -616,148 +683,155 @@ class RunPodDriver(CloudDriver):
                 # Ambiguous transport / gateway errors: check GET /v2/pods before doing anything else.
                 if http_code is None or http_code in (502, 503, 504):
                     pod_id = self._reconcile_ambiguous_create(pod_name, log_path, should_cancel=should_cancel)
-                    pod_name_created = pod_name
-                    chosen_tier = tier
-                    break
-                # Explicit HTTP response: only fall back to next tier for genuine capacity/stock exhaustion.
-                if _is_runpod_capacity_error(last_err):
+                elif _is_runpod_capacity_error(last_err):
                     saw_capacity_failure = True
                     continue
-                raise DriverError(last_err, capacity=False, http_status=http_code) from exc
+                else:
+                    raise DriverError(last_err, capacity=False, http_status=http_code) from exc
+            else:
+                if isinstance(created, dict) and created.get("id"):
+                    # Immediately hand off to the post-creation cleanup guard with zero fallible ops in between.
+                    pod_id = str(created["id"])
+                else:
+                    _append_log(log_path, f"[{tier}] unexpected 2xx create response without id ({pod_name}): {created}\n")
+                    pod_id = self._reconcile_ambiguous_create(pod_name, log_path, should_cancel=should_cancel)
 
-            if isinstance(created, dict) and created.get("id"):
-                # Immediately hand off to the post-creation cleanup guard with zero fallible ops in between.
-                pod_id = str(created["id"])
-                pod_name_created = pod_name
-                chosen_tier = tier
-                break
-
-            _append_log(log_path, f"[{tier}] unexpected 2xx create response without id ({pod_name}): {created}\n")
-            pod_id = self._reconcile_ambiguous_create(pod_name, log_path, should_cancel=should_cancel)
-            pod_name_created = pod_name
-            chosen_tier = tier
-            break
-
-        if not pod_id:
-            if saw_capacity_failure:
-                raise DriverError(
-                    f"RunPod {gpu} temporarily unavailable ({last_err or 'no capacity'})",
-                    capacity=True,
-                )
-            raise DriverError(last_err or f"Failed to allocate RunPod {gpu}", capacity=False)
-
-        # Keep cleanup / uncertain_session_id tracking active from the moment pod_id exists
-        # all the way through returning the SessionHandle.
-        poll_start = time.monotonic()
-        deadline = poll_start + PROVISION_POLL_TIMEOUT_S
-        ssh_endpoint: tuple[str, int, str] | None = None
-        last_logged_state: str | None = None
-        try:
-            _append_log(log_path, f"[{chosen_tier}] created pod {pod_id} ({pod_name_created})\n")
-            while time.monotonic() < deadline:
-                if should_cancel and should_cancel():
-                    raise DriverError("Allocation cancelled.", cancelled=True, capacity=False)
-                pod = self._request("GET", f"/v2/pods/{urllib.parse.quote(pod_id, safe='')}")
-                state = str(pod.get("status") or "").upper() if isinstance(pod, dict) else ""
-                elapsed = int(time.monotonic() - poll_start)
-                if state != last_logged_state:
-                    _append_log(log_path, f"[+{elapsed}s] {last_logged_state or 'NONE'} -> {state or 'UNKNOWN'}\n")
-                    last_logged_state = state
-                if state in ("ERROR", "EXITED", "TERMINATED"):
-                    raise DriverError(f"RunPod pod {pod_id} entered terminal state {state}", capacity=False)
-                if state == "RUNNING":
-                    ssh_endpoint = self._extract_direct_ssh(pod)
-                    if ssh_endpoint is not None:
-                        _append_log(
-                            log_path,
-                            f"[+{elapsed}s] ssh.direct ready: {ssh_endpoint[2]}@{ssh_endpoint[0]}:{ssh_endpoint[1]}\n",
-                        )
-                        break
-                if on_progress:
-                    stage = "container/SSH" if state == "RUNNING" else (state or "STARTING")
-                    on_progress("allocating", 0.12, f"Waiting for RunPod {gpu} {stage} ({elapsed}s)")
-                sleep_left = 3.0
-                while sleep_left > 0:
+            # Keep cleanup / uncertain_session_id tracking active from the moment pod_id exists
+            # all the way through returning the SessionHandle.
+            poll_start = time.monotonic()
+            deadline = poll_start + self.poll_timeout_s
+            ssh_endpoint: tuple[str, int, str] | None = None
+            last_logged_state: str | None = None
+            logged_ssh_diag = False
+            try:
+                _append_log(log_path, f"[{tier}] created pod {pod_id} ({pod_name})\n")
+                while time.monotonic() < deadline:
                     if should_cancel and should_cancel():
                         raise DriverError("Allocation cancelled.", cancelled=True, capacity=False)
-                    step = min(1.0, sleep_left)
-                    time.sleep(step)
-                    sleep_left -= step
+                    pod = self._request("GET", f"/v2/pods/{urllib.parse.quote(pod_id, safe='')}")
+                    state = str(pod.get("status") or "").upper() if isinstance(pod, dict) else ""
+                    elapsed = int(time.monotonic() - poll_start)
+                    if state != last_logged_state:
+                        _append_log(log_path, f"[+{elapsed}s] {last_logged_state or 'NONE'} -> {state or 'UNKNOWN'}\n")
+                        last_logged_state = state
+                    if state in ("ERROR", "EXITED", "TERMINATED"):
+                        raise DriverError(f"RunPod pod {pod_id} entered terminal state {state}", capacity=False)
+                    if state == "RUNNING":
+                        ssh_endpoint = self._extract_direct_ssh(pod)
+                        if ssh_endpoint is not None:
+                            _append_log(
+                                log_path,
+                                f"[+{elapsed}s] ssh.direct ready: {ssh_endpoint[2]}@{ssh_endpoint[0]}:{ssh_endpoint[1]}\n",
+                            )
+                            break
+                        if not logged_ssh_diag and elapsed >= 20:
+                            logged_ssh_diag = True
+                            _append_log(
+                                log_path,
+                                f"[+{elapsed}s] waiting for ssh.direct (ssh={pod.get('ssh')!r}, publicIp={pod.get('publicIp')!r})\n",
+                            )
+                    if on_progress:
+                        stage = "container/SSH" if state == "RUNNING" else (state or "STARTING")
+                        on_progress("allocating", 0.12, f"Waiting for RunPod {gpu} ({tier.title()}) {stage} ({elapsed}s)")
+                    sleep_left = self.poll_interval_s
+                    while sleep_left > 0:
+                        if should_cancel and should_cancel():
+                            raise DriverError("Allocation cancelled.", cancelled=True, capacity=False)
+                        step = min(1.0, sleep_left)
+                        time.sleep(step)
+                        sleep_left -= step
 
-            if ssh_endpoint is None:
-                raise DriverError(
-                    f"RunPod pod {pod_id} did not expose direct SSH within {PROVISION_POLL_TIMEOUT_S}s",
-                    capacity=False,
+                if ssh_endpoint is None:
+                    raise DriverError(
+                        f"RunPod pod {pod_id} ({tier}) did not expose direct SSH within {int(self.poll_timeout_s)}s",
+                        capacity=False,
+                    )
+
+                ssh_host, ssh_port, ssh_user = ssh_endpoint
+                # Wait up to ssh_ready_timeout_s for sshd inside the freshly booted container to accept TCP.
+                tcp_deadline = time.monotonic() + self.ssh_ready_timeout_s
+                tcp_ready = False
+                while time.monotonic() < tcp_deadline:
+                    if should_cancel and should_cancel():
+                        raise DriverError("Allocation cancelled.", cancelled=True, capacity=False)
+                    try:
+                        with socket.create_connection((ssh_host, ssh_port), timeout=5.0):
+                            tcp_ready = True
+                            break
+                    except OSError:
+                        time.sleep(min(2.0, self.poll_interval_s))
+                if not tcp_ready:
+                    raise DriverError(
+                        f"RunPod pod {pod_id} ({tier}) SSH port {ssh_host}:{ssh_port} did not accept connections within {int(self.ssh_ready_timeout_s)}s",
+                        capacity=False,
+                    )
+
+                self._clear_known_host(ssh_host, ssh_port)
+                _append_log(log_path, f"Pod {pod_id} RUNNING at {ssh_user}@{ssh_host}:{ssh_port} ({tier})\n")
+
+                actual_rate: float | None = None
+                if entry:
+                    cand_rate = entry.get("community_price") if tier == "COMMUNITY" else entry.get("secure_price")
+                    if isinstance(cand_rate, (int, float)) and float(cand_rate) > 0:
+                        actual_rate = round(float(cand_rate), 2)
+
+                meta: dict[str, Any] = {
+                    "ssh_host": ssh_host,
+                    "ssh_port": ssh_port,
+                    "ssh_user": ssh_user,
+                    "cloud": tier,
+                    "gpu_id": gpu_id,
+                }
+                if actual_rate is not None:
+                    meta["cost_rate"] = actual_rate
+
+                return SessionHandle(
+                    provider=self.id,
+                    session_id=pod_id,
+                    gpu=gpu,
+                    recipe_id=recipe_id,
+                    remote_port=0,
+                    local_port=0,
+                    started_ms=int(time.time() * 1000),
+                    log_path=str(log_path),
+                    meta=meta,
                 )
-
-            ssh_host, ssh_port, ssh_user = ssh_endpoint
-            # Wait up to SSH_READY_TIMEOUT_S for sshd inside the freshly booted container to accept TCP.
-            tcp_deadline = time.monotonic() + SSH_READY_TIMEOUT_S
-            tcp_ready = False
-            while time.monotonic() < tcp_deadline:
-                if should_cancel and should_cancel():
-                    raise DriverError("Allocation cancelled.", cancelled=True, capacity=False)
+            except Exception as exc:
+                # Partial-failure / cancellation safety: always terminate the created Pod so it never leaks billing.
+                was_cancelled = bool(getattr(exc, "cancelled", False))
+                err = (
+                    DriverError(str(exc), capacity=False, cancelled=was_cancelled)
+                    if not isinstance(exc, DriverError)
+                    else DriverError(
+                        str(exc),
+                        capacity=False,
+                        cancelled=was_cancelled,
+                        http_status=getattr(exc, "http_status", None),
+                    )
+                )
                 try:
-                    with socket.create_connection((ssh_host, ssh_port), timeout=5.0):
-                        tcp_ready = True
-                        break
-                except OSError:
-                    time.sleep(2.0)
-            if not tcp_ready:
-                raise DriverError(
-                    f"RunPod pod {pod_id} SSH port {ssh_host}:{ssh_port} did not accept connections within {SSH_READY_TIMEOUT_S}s",
-                    capacity=False,
-                )
+                    self.stop(pod_id)
+                except Exception:
+                    err.uncertain_session_id = pod_id
+                    err.capacity = False
+                    raise err from exc
 
-            self._clear_known_host(ssh_host, ssh_port)
-            _append_log(log_path, f"Pod {pod_id} RUNNING at {ssh_user}@{ssh_host}:{ssh_port} ({chosen_tier})\n")
+                if was_cancelled or (should_cancel and should_cancel()):
+                    raise err from exc
 
-            actual_rate: float | None = None
-            if entry:
-                cand_rate = entry.get("community_price") if chosen_tier == "COMMUNITY" else entry.get("secure_price")
-                if isinstance(cand_rate, (int, float)) and float(cand_rate) > 0:
-                    actual_rate = round(float(cand_rate), 2)
+                # Pod was confirmed terminated cleanly. Fall back to the next tier (e.g. COMMUNITY -> SECURE)
+                # or let the allocator fall back to the next GPU target in the recipe.
+                last_err = str(err)
+                saw_host_failure = True
+                _append_log(log_path, f"[{tier}] pod {pod_id} failed ({last_err}); terminated cleanly, falling back\n")
+                continue
 
-            meta: dict[str, Any] = {
-                "ssh_host": ssh_host,
-                "ssh_port": ssh_port,
-                "ssh_user": ssh_user,
-                "cloud": chosen_tier,
-                "gpu_id": gpu_id,
-            }
-            if actual_rate is not None:
-                meta["cost_rate"] = actual_rate
-
-            return SessionHandle(
-                provider=self.id,
-                session_id=pod_id,
-                gpu=gpu,
-                recipe_id=recipe_id,
-                remote_port=0,
-                local_port=0,
-                started_ms=int(time.time() * 1000),
-                log_path=str(log_path),
-                meta=meta,
+        if saw_capacity_failure or saw_host_failure:
+            raise DriverError(
+                last_err or f"RunPod {gpu} temporarily unavailable (no healthy host)",
+                capacity=True,
             )
-        except Exception as exc:
-            # Partial-failure / cancellation safety: always terminate the created Pod so it never leaks billing.
-            was_cancelled = bool(getattr(exc, "cancelled", False))
-            err = (
-                DriverError(str(exc), capacity=False, cancelled=was_cancelled)
-                if not isinstance(exc, DriverError)
-                else DriverError(
-                    str(exc),
-                    capacity=False,
-                    cancelled=was_cancelled,
-                    http_status=getattr(exc, "http_status", None),
-                )
-            )
-            try:
-                self.stop(pod_id)
-            except Exception:
-                err.uncertain_session_id = pod_id
-                err.capacity = False
-            raise err from exc
+        raise DriverError(last_err or f"Failed to allocate RunPod {gpu}", capacity=False)
 
     def _session_ssh(self, session: SessionHandle) -> tuple[str, int, str]:
         host = str((session.meta or {}).get("ssh_host") or "").strip()
@@ -779,6 +853,7 @@ class RunPodDriver(CloudDriver):
         recipe: dict[str, Any],
         api_key: str,
         on_progress: ProgressCallback | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> None:
         bootstrap_script = str(runtime.get("bootstrap_script") or "").strip()
         if not bootstrap_script:
@@ -870,14 +945,42 @@ PY
   return 1
 }
 
+PREV_RCHAR=""
 ABSENT=0
 while true; do
   sleep 30
-  if pgrep -f '^sshd(-session)?:[[:space:]]+[a-zA-Z0-9._-]+(@(notty|pts)|[[:space:]]*$)' >/dev/null 2>&1; then
+  PIDS="$(pgrep -f '^sshd(-session)?:[[:space:]]+[a-zA-Z0-9._-]+(@(notty|pts)|[[:space:]]*$)' 2>/dev/null || true)"
+  ALIVE=0
+  if [ -n "$PIDS" ]; then
+    CUR_RCHAR=0
+    READABLE=0
+    for p in $PIDS; do
+      if [ -r "/proc/$p/io" ]; then
+        val="$(awk '/^rchar:/ {print $2; exit}' "/proc/$p/io" 2>/dev/null || true)"
+        if [ -n "$val" ]; then
+          CUR_RCHAR=$((CUR_RCHAR + val))
+          READABLE=1
+        fi
+      fi
+    done
+    # Require advancing sshd read bytes (driven by client ServerAliveInterval=15)
+    # so a half-open orphan sshd left behind by a suspended laptop cannot keep
+    # resetting the dead-man's-switch.
+    if [ "$READABLE" -eq 0 ]; then
+      ALIVE=1
+    elif [ -z "$PREV_RCHAR" ] || [ "$CUR_RCHAR" -gt "$PREV_RCHAR" ]; then
+      ALIVE=1
+    fi
+    PREV_RCHAR="$CUR_RCHAR"
+  else
+    PREV_RCHAR=""
+  fi
+  if [ "$ALIVE" -eq 1 ]; then
     ABSENT=0
   else
     ABSENT=$((ABSENT + 30))
     if [ "$ABSENT" -ge "$LIMIT" ]; then
+      echo "[$(date -Is)] remote-watchdog: no live SSH traffic for ${ABSENT}s (limit=${LIMIT}s); terminating pod ${POD_ID}" >&2
       if terminate_self; then
         exit 0
       fi
@@ -887,7 +990,7 @@ done
 OMARCHY_WD
 chmod 700 /workspace/omarchy-cloud/remote-watchdog.sh
 pkill -f '/workspace/omarchy-cloud/remote-watchdog.sh' 2>/dev/null || true
-nohup /workspace/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SECONDS}" "${OMARCHY_CLOUD_POD_ID}" >/dev/null 2>&1 < /dev/null &
+nohup /workspace/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SECONDS}" "${OMARCHY_CLOUD_POD_ID}" >> /workspace/omarchy-cloud/remote-watchdog.log 2>&1 < /dev/null &
 """
 
         exports = "\n".join(f"export {k}={shlex.quote(v)}" for k, v in env_vars.items())
@@ -900,29 +1003,35 @@ nohup /workspace/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SEC
         log_file = Path(session.log_path or (self.log_dir / f"{session.recipe_id}.log"))
         ssh_cmd = self._ssh_base_args(key_path, ssh_host, ssh_port, ssh_user) + ["bash"]
 
-        retry_delays = (5, 10, 15)
+        retry_delays = self.bootstrap_retry_delays
         rc = 1
         for attempt in range(len(retry_delays) + 1):
+            if should_cancel and should_cancel():
+                raise DriverError("Bootstrap cancelled.", cancelled=True)
             with log_file.open("a", encoding="utf-8") as lf:
                 lf.write(f"\n--- RunPod bootstrap attempt {attempt + 1}/{len(retry_delays) + 1} at {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n")
                 lf.flush()
                 try:
-                    proc = subprocess.run(
+                    rc = run_cancelable_ssh(
                         ssh_cmd,
-                        input=full_script,
-                        stdout=lf,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        timeout=1800,
+                        full_script,
+                        lf,
+                        timeout_s=1800.0,
+                        should_cancel=should_cancel,
                     )
                 except subprocess.TimeoutExpired as exc:
                     lf.write("\n--- Bootstrap timed out after 1800s ---\n")
                     raise DriverError("Bootstrap timed out on RunPod — click for logs") from exc
-            rc = proc.returncode
             if rc == 0 or rc == 42:
                 break
             if rc == 255 and attempt < len(retry_delays):
-                time.sleep(retry_delays[attempt])
+                sleep_left = float(retry_delays[attempt])
+                while sleep_left > 0:
+                    if should_cancel and should_cancel():
+                        raise DriverError("Bootstrap cancelled.", cancelled=True)
+                    step = min(0.5, sleep_left)
+                    time.sleep(step)
+                    sleep_left -= step
                 continue
             break
 
@@ -942,6 +1051,8 @@ nohup /workspace/omarchy-cloud/remote-watchdog.sh "${OMARCHY_CLOUD_IDLE_STOP_SEC
         ssh_host, ssh_port, ssh_user = self._session_ssh(session)
         cmd = [
             "ssh",
+            "-F",
+            "/dev/null",
             "-N",
             "-o",
             "ExitOnForwardFailure=yes",

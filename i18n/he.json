@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "הפעלת SSH תפוסה — לחץ ליומנים",
   "cloud.err.startTimeout": "תם הזמן להפעלה — לחץ ליומנים",
   "cloud.err.startFailed": "ההפעלה נכשלה — לחץ ליומנים",
+  "cloud.err.stopUnconfirmed": "העצירה לא אושרה — מנסה שוב אוטומטית (לחץ ליומנים)",
   "cloud.phase.waitingGpu": "ממתין ל-GPU...",
   "cloud.phase.checkingCache": "בודק מטמון בינארי",
   "cloud.phase.sshReset": "מתחבר מחדש ל-SSH..."

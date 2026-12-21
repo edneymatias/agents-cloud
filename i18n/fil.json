@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "SSH session busy — click for logs",
   "cloud.err.startTimeout": "Startup timed out — click for logs",
   "cloud.err.startFailed": "Startup failed — click for logs",
+  "cloud.err.stopUnconfirmed": "Hindi nakumpirma ang paghinto — awtomatikong sumusubok muli (i-click para sa mga log)",
   "cloud.phase.waitingGpu": "Waiting for GPU...",
   "cloud.phase.checkingCache": "Checking binary cache",
   "cloud.phase.sshReset": "Reconnecting SSH..."

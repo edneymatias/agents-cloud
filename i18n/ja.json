@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "SSHセッションが使用中です — クリックしてログを表示",
   "cloud.err.startTimeout": "起動がタイムアウトしました — クリックしてログを表示",
   "cloud.err.startFailed": "起動に失敗しました — クリックしてログを表示",
+  "cloud.err.stopUnconfirmed": "停止を確認できませんでした — 自動再試行中（クリックしてログを表示）",
   "cloud.phase.waitingGpu": "GPUを待機中...",
   "cloud.phase.checkingCache": "バイナリキャッシュを確認中",
   "cloud.phase.sshReset": "SSHを再接続中..."

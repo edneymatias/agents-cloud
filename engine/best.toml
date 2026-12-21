@@ -5,21 +5,24 @@
 provider = "colab"
 gpu = "G4"
 recipes = ["inkling-2-mini-colab", "qwen3.8-flash-next-colab"]
-images = ["qwen-image-20b-colab", "flux2-klein-4b-colab"]
+images = ["qwen-image-20b-colab", "z-image-turbo-colab", "flux2-klein-4b-colab"]
+videos = ["minimax-h3-colab"]
 music = ["ace-step-1.5-turbo-colab"]
 
 [[class]]
 provider = "colab"
 gpu = "A100"
 recipes = ["inkling-2-mini-colab", "qwen3.8-flash-next-colab"]
-images = ["qwen-image-20b-colab", "flux2-klein-4b-colab"]
+images = ["qwen-image-20b-colab", "z-image-turbo-colab", "flux2-klein-4b-colab"]
+videos = ["minimax-h3-colab"]
 music = ["ace-step-1.5-turbo-colab"]
 
 [[class]]
 provider = "colab"
 gpu = "L4"
 recipes = ["qwen3-coder-30b-colab-l4"]
-images = ["qwen-image-20b-colab", "flux2-klein-4b-colab"]
+images = ["qwen-image-20b-colab", "z-image-turbo-colab", "flux2-klein-4b-colab"]
+videos = ["minimax-h3-colab"]
 music = ["ace-step-1.5-turbo-colab"]
 
 [[class]]
@@ -54,5 +57,6 @@ music = ["ace-step-1.5-turbo-runpod"]
 provider = "runpod"
 gpu = "*"
 recipes = ["inkling-2-mini-runpod"]
-images = ["qwen-image-20b-runpod"]
+images = ["qwen-image-20b-runpod", "z-image-turbo-runpod"]
+videos = ["minimax-h3-runpod"]
 music = ["ace-step-1.5-turbo-runpod"]

@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "SSH session busy — click for logs",
   "cloud.err.startTimeout": "Startup timed out — click for logs",
   "cloud.err.startFailed": "Startup failed — click for logs",
+  "cloud.err.stopUnconfirmed": "நிறுத்தம் உறுதிப்படுத்தப்படவில்லை — தானாக மீண்டும் முயற்சிக்கிறது (பதிவுகளுக்கு கிளிக் செய்க)",
   "cloud.phase.waitingGpu": "Waiting for GPU...",
   "cloud.phase.checkingCache": "Checking binary cache",
   "cloud.phase.sshReset": "Reconnecting SSH..."

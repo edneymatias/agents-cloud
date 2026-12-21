@@ -4,7 +4,67 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Callable
+import subprocess
+import time
+from typing import IO, Any, Callable
+
+
+def run_cancelable_ssh(
+    cmd: list[str],
+    script_input: str,
+    stdout_file: IO[str],
+    timeout_s: float = 1800.0,
+    should_cancel: Callable[[], bool] | None = None,
+) -> int:
+    """Run an SSH bootstrap script while polling `should_cancel` so Stop interrupts immediately."""
+    if should_cancel and should_cancel():
+        raise DriverError("Bootstrap cancelled.", cancelled=True)
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=stdout_file,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    if proc.stdin is not None:
+        try:
+            proc.stdin.write(script_input)
+            proc.stdin.flush()
+        except BrokenPipeError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+    deadline = time.monotonic() + float(timeout_s)
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            return rc
+        if should_cancel and should_cancel():
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except OSError:
+                    pass
+            raise DriverError("Bootstrap cancelled.", cancelled=True)
+        if time.monotonic() >= deadline:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except OSError:
+                    pass
+            raise subprocess.TimeoutExpired(cmd, timeout_s)
+        time.sleep(0.25)
 
 
 class DriverError(RuntimeError):
@@ -117,6 +177,7 @@ class CloudDriver(ABC):
         recipe: dict[str, Any],
         api_key: str,
         on_progress: ProgressCallback | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> None:
         """Install/download and start the model server inside the allocated runtime."""
 

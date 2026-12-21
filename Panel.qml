@@ -978,6 +978,8 @@ Panel {
       return cloudStrings.t("cloud.err.startTimeout")
     if (low.indexOf("bootstrap failed") >= 0)
       return cloudStrings.t("cloud.err.startFailed")
+    if (low.indexOf("stop unconfirmed") >= 0)
+      return cloudStrings.t("cloud.err.stopUnconfirmed")
     return clean.length > 120 ? clean.slice(0, 117) + "..." : clean
   }
   property string addProvider: ""

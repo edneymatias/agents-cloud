@@ -8,7 +8,7 @@ Don't have a DGX Spark or a desktop GPU? **Already paying for Google AI Pro / Ul
 
 **Agents Cloud** brings on-demand cloud GPUs straight into Omarchy's native Agents bar panel alongside your AI subscriptions and local models. It's a self-contained drop-in fork of Omarchy's built-in `omarchy.agents` bar plugin (compatible with Omarchy 4.5 / 4.6+ / Qt 6.12).
 
-Spin up a **Google Colab** GPU (`L4`, `A100`, `T4`, `G4`) or a **RunPod** Pod (`RTX A6000`, `A40`, `RTX 4090`, `RTX 4000 Ada`, `L4`, `L40`, `A100`, `RTX PRO 4000/4500/6000`) with one click, tunnel it straight to `127.0.0.1`, and use it seamlessly with **Pi**, **Fantasi** (image generation), and **Flowtunes** (music generation) — with zero-compile SHA-256-verified runtimes, live balance & GPU price metering, and automatic idle shutdown so you never burn credits by accident.
+Spin up a **Google Colab** GPU (`L4`, `A100`, `T4`, `G4`) or a **RunPod** Pod (`RTX A4000`, `RTX A5000`, `RTX 4000 Ada`, `RTX 4090`, `L4`, `A40`, `RTX A6000`, `L40`, `A100`, `RTX PRO 4000/4500/6000`) with one click, tunnel it straight to `127.0.0.1`, and use it seamlessly with **Pi**, **Fantasi** (image & video generation), and **Flowtunes** (music generation) — with zero-compile SHA-256-verified runtimes, live balance & GPU price metering, and automatic idle shutdown so you never burn credits by accident.
 
 ---
 
@@ -17,12 +17,12 @@ Spin up a **Google Colab** GPU (`L4`, `A100`, `T4`, `G4`) or a **RunPod** Pod (`
 - **Native Omarchy experience** — Keeps every feature of `omarchy.agents` (Claude, Codex, Grok, Gemini, Cursor, Copilot, OpenRouter, local & paired models) and adds a **Use a cloud model** section in the `+` menu, with added cloud recipes visually grouped directly beneath their provider's live balance.
 - **Two cloud GPU providers out of the box**:
   - **Google Colab** — Put existing Gemini Pro/Ultra or Colab Pro Compute Units (`CU`) to work with OAuth sign-in.
-  - **RunPod** — Zero-CLI pure stdlib HTTPS integration against **RunPod REST API v2** with inline masked API key sign-in (`0600` local storage), live `USD` balance metering, and automatic **Community → Secure Cloud** fallback.
-- **Live RunPod pricing & cheapest in-stock GPU selection** — Refreshes RunPod's live GPU catalog alongside your balance, automatically selecting the cheapest in-stock curated GPU for each recipe and displaying the actual allocated tier rate (`Community` vs `Secure`) while running.
-- **Coding, Images & Music out of the box** — Curated TOML recipes grouped under **Coding**, **Fantasi**, and **Flowtunes**, with automatic GPU fallback and a polite auto-wait queue when capacity is temporarily busy.
+  - **RunPod** — Zero-CLI pure stdlib HTTPS integration against **RunPod REST API v2** with inline masked API key sign-in (`0600` local storage), live `USD` balance metering, and two-pool **Secure → Community Cloud** allocation (trying all compatible in-stock Secure Cloud GPUs cheapest-first before falling back to Community Cloud with an explicit desktop notice and UI badge).
+- **Live RunPod pricing & cheapest in-stock GPU selection** — Refreshes RunPod's live GPU catalog alongside your balance, automatically selecting the cheapest in-stock curated Secure Cloud GPU for each recipe and displaying the actual allocated tier rate (`Secure` vs `Community`) while running.
+- **Coding, Images, Video & Music out of the box** — Curated TOML recipes grouped under **Coding**, **Fantasi**, and **Flowtunes**, with automatic GPU fallback and a polite auto-wait queue when capacity is temporarily busy.
 - **Omarchy Skills, Star (`★`) & Sparkles (`✨`)** — Active cloud coding models support starring as default (with automatic fallback when stopped or removed) and inline `✨` actions to build Omarchy themes, plugins, apps, and games with `pi`.
-- **Hardened lifecycle & billing protection** — Atomic lock-protected state transitions, cooperative cancellation during in-flight allocation and polling, ambiguous create reconciliation by unique Pod name, confirmed remote stops (`DELETE /v2/pods/{id}` / `colab vm stop` — never drops an unconfirmed billable session ID), a suspend-aware local watchdog (`CLOCK_BOOTTIME`) with 2-min idle warning, remote dead-man's-switches on both Colab and RunPod (with `sshd` `ClientAliveInterval` for laptop suspend, using only RunPod's Pod-scoped container environment — never sending your API key to a Pod), and reboot orphan reconciliation.
-- **Zero-compile, SHA-256-verified runtimes** — Coding runs on official **TensorFold `v1.3.8`** (`linux-x86_64`, Apache-2.0) and official **Ollama `v0.40.19`**; Fantasi (`sd-server`) and Flowtunes (`ace-server`) use prebuilt static `x86_64` CUDA (`sm_80/89/120`) binaries from `runtimes-v1`. Every binary is verified with `sha256sum -c` before execution — zero `git clone`, zero `cmake`, zero `pip install` inside runtimes, and ~45s cold starts from the very first run.
+- **Hardened lifecycle & billing protection** — Atomic lock-protected state transitions, cooperative cancellation during in-flight allocation, polling, and SSH bootstrap, ambiguous create reconciliation by unique Pod name, confirmed remote stops (`DELETE /v2/pods/{id}` / `colab stop` with wake-from-sleep retries and automatic `stop_failed` reconciliation — never dropping an unconfirmed billable session ID), a suspend-aware local watchdog (`CLOCK_BOOTTIME`) with 2-min idle warning, remote dead-man's-switches on both Colab and RunPod that verify live SSH keepalive traffic via `/proc/<pid>/io` (`rchar`) so suspended laptops cannot keep an orphaned `sshd` billing, and reboot orphan reconciliation.
+- **Zero-compile, SHA-256-verified runtimes** — Coding runs on official **TensorFold `v1.3.8`** (`linux-x86_64`, Apache-2.0) and official **Ollama `v0.40.19`** (with `q8_0` KV cache and pre-ready prefill+decode warmup); Fantasi (`sd-server`) and Flowtunes (`ace-server`) use portable prebuilt static `x86_64` CUDA (`sm_80/86/89/120`, AVX2/no-AVX-512) binaries from `runtimes-v2` with automatic CUDA 12 runtime discovery on CUDA 13 hosts. Every binary is verified with `sha256sum -c` before execution — zero `git clone`, zero `cmake`, zero `pip install` inside runtimes, and ~45s cold starts from the very first run.
 - **Sticky, clickable provider notifications** — Desktop notifications carry the provider's icon and stay visible until you click to open Pi, Fantasi, or Flowtunes.
 - **Fully localized in 50 languages** — UI labels, progress phases, and error messages translated across all 50 Omarchy shell locales.
 - **Extensible `CloudDriver` architecture** — Clean provider interface ready for Vast.ai, DigitalOcean, GCP, and AWS.
@@ -98,12 +98,14 @@ RunPod recipes automatically pick the **cheapest in-stock curated GPU** from the
 | **Coding** | **Inkling 2 Mini** | TensorFold (`tensorfold-x86-cuda`) | A100 → G4 | A40 / RTX A6000 / RTX PRO 4500 / L40 / A100 SXM | Pi (`>_`) |
 | **Coding** | **Qwen3.8 Flash Next** | TensorFold (`tensorfold-x86-cuda`) | G4 → A100 | A100 PCIe / A100 SXM / RTX PRO 6000 | Pi (`>_`) |
 | **Coding** | **Qwen3.8 27B** | TensorFold (`tensorfold-x86-cuda`) | A100 → G4 | A40 / RTX A6000 / L40 / A100 SXM | Pi (`>_`) |
-| **Coding** | **Qwen3-Coder 30B-A3B** | Ollama (`ollama-x86-cuda`) | L4 → A100 → G4 | RTX 4090 / L4 / RTX PRO 4000 / L40 | Pi (`>_`) |
+| **Coding** | **Qwen3-Coder 30B-A3B** | Ollama (`ollama-x86-cuda`) | L4 → A100 → G4 | RTX A5000 / RTX 4000 Ada / RTX PRO 4000 / L4 / RTX 4090 / A40 | Pi (`>_`) |
 | **Coding** | **Qwen3 14B** | Ollama (`ollama-x86-cuda`) | T4 → L4 → A100 | — | Pi (`>_`) |
-| **Fantasi** | **FLUX.1 Dev** | `sd-server` (`sdcpp-x86-cuda`) | L4 → A100 → G4 | RTX 4090 / L4 / RTX PRO 4000 / L40 | Fantasi |
-| **Fantasi** | **Qwen-Image 20B** | `sd-server` (`sdcpp-x86-cuda`) | L4 → A100 → G4 | RTX 4090 / L4 / RTX PRO 4000 / L40 | Fantasi |
-| **Fantasi** | **FLUX.2 Klein 4B** | `sd-server` (`sdcpp-x86-cuda`) | L4 → A100 → G4 | RTX 4000 Ada / RTX 4090 / RTX PRO 4000 / L4 | Fantasi |
-| **Flowtunes** | **ACE-Step 1.5 Turbo** | ACE-Step (`acestep-x86-cuda`) | L4 → A100 → G4 | RTX 4000 Ada / RTX 4090 / RTX PRO 4000 / L4 | Flowtunes |
+| **Fantasi** | **Z-Image Turbo** | `sd-server` (`sdcpp-x86-cuda`) | L4 → A100 → G4 | RTX A4000 / RTX A5000 / RTX 4000 Ada / RTX PRO 4000 / L4 / RTX 4090 | Fantasi |
+| **Fantasi** | **FLUX.1 Dev** | `sd-server` (`sdcpp-x86-cuda`) | L4 → A100 → G4 | RTX A5000 / RTX 4000 Ada / RTX PRO 4000 / L4 / RTX 4090 / A40 | Fantasi |
+| **Fantasi** | **Qwen-Image 20B** | `sd-server` (`sdcpp-x86-cuda`) | L4 → A100 → G4 | RTX A5000 / RTX 4000 Ada / RTX PRO 4000 / L4 / RTX 4090 / A40 | Fantasi |
+| **Fantasi** | **FLUX.2 Klein 4B** | `sd-server` (`sdcpp-x86-cuda`) | L4 → A100 → G4 | RTX A4000 / RTX A5000 / RTX 4000 Ada / RTX PRO 4000 / L4 / RTX 4090 | Fantasi |
+| **Fantasi** | **MiniMax H3** *(video)* | `sd-server` (`sdcpp-x86-cuda`) | L4 → A100 → G4 | RTX A5000 / RTX 4000 Ada / RTX PRO 4000 / L4 / RTX 4090 / A40 | Fantasi |
+| **Flowtunes** | **ACE-Step 1.5 Turbo** | ACE-Step (`acestep-x86-cuda`) | L4 → A100 → G4 | RTX A4000 / RTX A5000 / RTX 4000 Ada / RTX PRO 4000 / L4 / RTX 4090 | Flowtunes |
 
 ---
 

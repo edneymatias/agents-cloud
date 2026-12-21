@@ -1,9 +1,11 @@
+"""Zero-mock tests for agent-local/status.json bridge and pi/opencode overlay generation."""
+
+from __future__ import annotations
+
 import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 from engine.state import (
     load_cloud_status,
@@ -12,19 +14,16 @@ from engine.state import (
     write_opencode_overlay,
     write_pi_overlay,
 )
+from engine.tests.helpers import ScopedEnv, xdg_env
 
 
 class TestStateBridge(unittest.TestCase):
     def test_bridge_preserves_local_models_and_exposes_fantasi_flowtunes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            env = {
-                "XDG_STATE_HOME": os.path.join(tmp, "state"),
-                "XDG_CONFIG_HOME": os.path.join(tmp, "config"),
-                "PI_CODING_AGENT_DIR": os.path.join(tmp, "pi-agent"),
-            }
-            Path(env["PI_CODING_AGENT_DIR"]).mkdir(parents=True, exist_ok=True)
-            with mock.patch.dict(os.environ, env, clear=False):
-                # Seed an existing local model in agent-local/status.json.
+            root = Path(tmp)
+            pi_dir = root / "pi-agent"
+            pi_dir.mkdir(parents=True, exist_ok=True)
+            with ScopedEnv(xdg_env(root, PI_CODING_AGENT_DIR=str(pi_dir))):
                 ldir = local_state_dir()
                 ldir.mkdir(parents=True, exist_ok=True)
                 (ldir / "status.json").write_text(

@@ -1,4 +1,4 @@
-# Prebuilt static acestep.cpp `ace-server` (x86_64 CUDA sm_80/89/120) verified by SHA-256.
+# Prebuilt static acestep.cpp `ace-server` (x86_64 CUDA sm_80/86/89/120, AVX2) verified by SHA-256.
 # Zero compilation on the remote GPU; exposes api = "acestep" on remote :8085 with ACE_API_KEY.
 api = "acestep"
 port = 8085
@@ -15,13 +15,13 @@ chmod 700 "$WORK_BASE" "$WORK_DIR"
 cd "$WORK_DIR"
 
 ACE_ARCHIVE="ace-server-linux-x86_64-cuda.tar.gz"
-ACE_URL="https://github.com/edneymatias/agents-cloud/releases/download/runtimes-v1/${ACE_ARCHIVE}"
-ACE_SHA256="e546e5e0999b3ce553334f512ccb736678e4c4d7a959b0da91ed0637e4ac0b4e"
+ACE_URL="https://github.com/edneymatias/agents-cloud/releases/download/runtimes-v2/${ACE_ARCHIVE}"
+ACE_SHA256="658a1d6b9b24abf7cdb61fa8f42d48d310e5a30d54165a2f9fd703f7b34bd5fc"
 
 if [ ! -x "$BIN_DIR/ace-server" ]; then
-  echo "[1/3] Downloading verified static ace-server (x86_64 CUDA sm_80/89/120)..."
+  echo "[1/3] Downloading verified static ace-server (x86_64 CUDA sm_80/86/89/120)..."
   ACE_TMP="${WORK_DIR}/${ACE_ARCHIVE}"
-  curl -fsSL -o "$ACE_TMP" "$ACE_URL"
+  curl -4 -fsSL --connect-timeout 15 --speed-time 30 --speed-limit 262144 --retry 2 --retry-delay 2 -o "$ACE_TMP" "$ACE_URL"
   printf '%s  %s\n' "$ACE_SHA256" "$ACE_TMP" | sha256sum -c -
   tar -xzf "$ACE_TMP" -C "$BIN_DIR"
   rm -f "$ACE_TMP"
@@ -30,7 +30,14 @@ fi
 
 echo "[2/3] Downloading ACE-Step weights from Hugging Face (stdlib + curl, LFS SHA-256 verified)..."
 python3 - <<'PY'
-import hashlib, json, os, subprocess, urllib.parse, urllib.request
+import hashlib, json, os, socket, subprocess, urllib.parse, urllib.request
+
+_orig_getaddrinfo = socket.getaddrinfo
+def _ipv4_first_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    res = _orig_getaddrinfo(host, port, family, type, proto, flags)
+    v4 = [r for r in res if r[0] == socket.AF_INET]
+    return v4 or res
+socket.getaddrinfo = _ipv4_first_getaddrinfo
 
 models_dir = os.path.join(os.environ.get("OMARCHY_CLOUD_WORK_DIR", "/content/omarchy-cloud"), "acestep", "models")
 token = os.environ.get("HF_TOKEN", "").strip()
@@ -76,7 +83,7 @@ def _download_file(repo: str, rev: str, fname: str, meta: dict) -> str:
             return out_path
     tmp_path = out_path + ".part"
     url = f"https://huggingface.co/{repo}/resolve/{urllib.parse.quote(rev, safe='')}/{urllib.parse.quote(fname, safe='/')}"
-    cmd = ["curl", "-fsSL", "--retry", "3", "--retry-delay", "2", "-C", "-", "-o", tmp_path]
+    cmd = ["curl", "-4", "-fsSL", "--connect-timeout", "15", "--speed-time", "30", "--speed-limit", "262144", "--retry", "2", "--retry-delay", "2", "-C", "-", "-o", tmp_path]
     curl_stdin = None
     if token:
         if any(ord(c) < 32 for c in token):
@@ -110,6 +117,41 @@ PY
 echo "[3/3] Starting ace-server on 127.0.0.1:${OMARCHY_CLOUD_PORT}..."
 pkill -f "ace-server" 2>/dev/null || true
 sleep 1
+
+# Ensure CUDA 12 shared libraries (libcudart.so.12 / libcublas.so.12) are discoverable
+# even on hosts whose default /usr/local/cuda moved to CUDA 13+ (e.g. Google Colab).
+_collect_cuda12_libs() {
+  local dirs=""
+  local p d
+  for p in \
+    /usr/local/cuda-12*/lib64/libcudart.so.12 \
+    /usr/local/cuda-12*/lib64/libcublas.so.12 \
+    /usr/local/cuda/lib64/libcudart.so.12 \
+    /usr/local/lib/python*/dist-packages/nvidia/*/lib/libcudart.so.12 \
+    /usr/local/lib/python*/dist-packages/nvidia/*/lib/libcublas.so.12; do
+    [ -e "$p" ] || continue
+    d="$(dirname "$p")"
+    case ":$dirs:" in *":$d:"*) ;; *) dirs="${dirs:+$dirs:}$d" ;; esac
+  done
+  printf '%s' "$dirs"
+}
+CUDA12_DIRS="$(_collect_cuda12_libs)"
+if [ -n "$CUDA12_DIRS" ]; then
+  export LD_LIBRARY_PATH="${CUDA12_DIRS}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+if ldd "$BIN_DIR/ace-server" 2>/dev/null | grep -q "not found"; then
+  echo "Installing CUDA 12 runtime libraries (libcudart/libcublas)..."
+  apt-get -qq update >/dev/null 2>&1 || true
+  CUDART_PKG="$(apt-cache pkgnames cuda-cudart-12- 2>/dev/null | sort -V | tail -n1 || true)"
+  CUBLAS_PKG="$(apt-cache pkgnames libcublas-12- 2>/dev/null | sort -V | tail -n1 || true)"
+  if [ -n "$CUDART_PKG" ] && [ -n "$CUBLAS_PKG" ]; then
+    DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends "$CUDART_PKG" "$CUBLAS_PKG" >/dev/null 2>&1 || true
+  fi
+  CUDA12_DIRS="$(_collect_cuda12_libs)"
+  if [ -n "$CUDA12_DIRS" ]; then
+    export LD_LIBRARY_PATH="${CUDA12_DIRS}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  fi
+fi
 
 nohup "$BIN_DIR/ace-server" \
   --host 127.0.0.1 \

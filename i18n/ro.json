@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "Sesiune SSH ocupată — clic pentru jurnale",
   "cloud.err.startTimeout": "Timp expirat la pornire — clic pentru jurnale",
   "cloud.err.startFailed": "Pornire eșuată — clic pentru jurnale",
+  "cloud.err.stopUnconfirmed": "Oprire neconfirmată — se reîncearcă automat (clic pentru jurnale)",
   "cloud.phase.waitingGpu": "Se așteaptă GPU...",
   "cloud.phase.checkingCache": "Se verifică cache-ul binar",
   "cloud.phase.sshReset": "Se reconectează SSH..."

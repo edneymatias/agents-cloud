@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "SSH relace zaneprázdněna — klikněte pro protokoly",
   "cloud.err.startTimeout": "Vypršel čas spuštění — klikněte pro protokoly",
   "cloud.err.startFailed": "Spuštění selhalo — klikněte pro protokoly",
+  "cloud.err.stopUnconfirmed": "Zastavení nepotvrzeno — automaticky se opakuje (klikněte pro logy)",
   "cloud.phase.waitingGpu": "Čekání na GPU...",
   "cloud.phase.checkingCache": "Kontrola binární mezipaměti",
   "cloud.phase.sshReset": "Opětovné připojování SSH..."

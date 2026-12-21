@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "Sessione SSH occupata — clicca per i log",
   "cloud.err.startTimeout": "Timeout avvio — clicca per i log",
   "cloud.err.startFailed": "Avvio fallito — clicca per i log",
+  "cloud.err.stopUnconfirmed": "Arresto non confermato — nuovo tentativo automatico (clicca per i log)",
   "cloud.phase.waitingGpu": "In attesa di GPU...",
   "cloud.phase.checkingCache": "Verifica cache binaria",
   "cloud.phase.sshReset": "Riconnessione SSH..."

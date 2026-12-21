@@ -18,7 +18,7 @@ jobs:
       image: nvidia/cuda:12.8.1-devel-ubuntu24.04
     env:
       SDCPP_COMMIT: "f93d45bb33bccf15ccfd8df63202b63431c7dc83"
-      CUDA_ARCHS: "80;89;120"
+      CUDA_ARCHS: "80;86;89;120"
     steps:
       - name: Install build tools
         run: |
@@ -38,9 +38,15 @@ jobs:
             -DBUILD_SHARED_LIBS=OFF \
             -DSD_CUDA=ON \
             -DSD_CUDA_CUTLASS_PATH="" \
+            -DGGML_NATIVE=OFF \
+            -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON \
+            -DGGML_AVX512=OFF \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHS"
           cmake --build /work/sdcpp-build --target sd-server -j "$(nproc)"
+          # Cloud hosts vary (e.g. AMD Zen 2 has no AVX-512): an AVX-512 build dies with SIGILL there.
+          zmm="$(objdump -d /work/sdcpp-build/bin/sd-server | grep -c '%zmm' || true)"
+          if [ "$zmm" -ne 0 ]; then echo "::error::AVX-512 instructions found ($zmm)"; exit 1; fi
           strip /work/sdcpp-build/bin/sd-server || true
           ldd /work/sdcpp-build/bin/sd-server || true
           tar -czf "$GITHUB_WORKSPACE/dist/sd-server-linux-x86_64-cuda.tar.gz" -C /work/sdcpp-build/bin sd-server
@@ -59,7 +65,7 @@ jobs:
       image: nvidia/cuda:12.8.1-devel-ubuntu24.04
     env:
       ACESTEP_COMMIT: "973517be024ff8b6bbd50e0adc9e308ab2ed71b3"
-      CUDA_ARCHS: "80;89;120"
+      CUDA_ARCHS: "80;86;89;120"
     steps:
       - name: Install build tools
         run: |
@@ -78,10 +84,16 @@ jobs:
           cmake -G Ninja -S /work/acestep -B /work/acestep-build \
             -DBUILD_SHARED_LIBS=OFF \
             -DGGML_CUDA=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON \
+            -DGGML_AVX512=OFF \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHS"
           cmake --build /work/acestep-build --target ace-server -j "$(nproc)"
           ACE_BIN="$(find /work/acestep-build -maxdepth 2 -type f -name ace-server -executable | head -n1)"
+          # Cloud hosts vary (e.g. AMD Zen 2 has no AVX-512): an AVX-512 build dies with SIGILL there.
+          zmm="$(objdump -d "$ACE_BIN" | grep -c '%zmm' || true)"
+          if [ "$zmm" -ne 0 ]; then echo "::error::AVX-512 instructions found ($zmm)"; exit 1; fi
           strip "$ACE_BIN" || true
           ldd "$ACE_BIN" || true
           tar -czf "$GITHUB_WORKSPACE/dist/ace-server-linux-x86_64-cuda.tar.gz" -C "$(dirname "$ACE_BIN")" ace-server
@@ -127,5 +139,5 @@ jobs:
           else
             gh release create "$TAG" --repo "$REPO" dist/* \
               --title "Prebuilt CUDA Runtimes ($TAG)" \
-              --notes "Static x86_64 CUDA (sm_80/89/120) builds of sd-server (stable-diffusion.cpp f93d45b) and ace-server (acestep.cpp 973517b) with SHA256SUMS."
+              --notes "Static x86_64 CUDA (sm_80/86/89/120, AVX2/no-AVX512) builds of sd-server (stable-diffusion.cpp f93d45b) and ace-server (acestep.cpp 973517b) with SHA256SUMS."
           fi

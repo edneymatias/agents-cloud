@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "SSH munkamenet foglalt — kattints a naplókért",
   "cloud.err.startTimeout": "Indítási időtúllépés — kattints a naplókért",
   "cloud.err.startFailed": "Indítás sikertelen — kattints a naplókért",
+  "cloud.err.stopUnconfirmed": "Leállítás nincs megerősítve — automatikus újrapróbálkozás (kattintson a naplókhoz)",
   "cloud.phase.waitingGpu": "Várakozás GPU-ra...",
   "cloud.phase.checkingCache": "Bináris gyorsítótár ellenőrzése",
   "cloud.phase.sshReset": "SSH újracsatlakozás..."

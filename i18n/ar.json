@@ -37,6 +37,7 @@
   "cloud.err.sshBusy": "جلسة SSH مشغولة — انقر لعرض السجلات",
   "cloud.err.startTimeout": "انتهت مهلة التشغيل — انقر لعرض السجلات",
   "cloud.err.startFailed": "فشل التشغيل — انقر لعرض السجلات",
+  "cloud.err.stopUnconfirmed": "لم يتم تأكيد الإيقاف — جارٍ إعادة المحاولة تلقائيًا (انقر للسجلات)",
   "cloud.phase.waitingGpu": "بانتظار GPU...",
   "cloud.phase.checkingCache": "التحقق من ذاكرة التخزين المؤقت",
   "cloud.phase.sshReset": "إعادة اتصال SSH..."
